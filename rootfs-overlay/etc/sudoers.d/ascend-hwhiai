@@ -1,0 +1,1 @@
+HwHiAiUser ALL=(root) NOPASSWD:/var/add_aicpu_tid_to_tasks.sh,/bin/date -s *,/var/prof_collect.sh

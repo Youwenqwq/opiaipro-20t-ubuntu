@@ -1,0 +1,76 @@
+# Orange Pi AI Pro 20T — Ubuntu 24.04 Minimal Image Builder
+
+为 **Orange Pi AI Pro 20T（Ascend 310B1）** 构建纯净、可复现的 **Ubuntu 24.04.5 LTS（Noble）Minimal** 系统镜像。
+
+本仓库不包含任何华为闭源二进制文件或预编译内核模块；构建脚本会直接从官方 `20250922` 镜像提取必要的底层驱动与内核头文件，并在容器内现场编译风扇修复模块。
+
+## 特性
+
+- **Ubuntu 24.04.5 LTS Minimal**：保留原厂 `5.10.0+` 内核与 Ascend 310B1 25.2.0 驱动栈，完整支持 `npu-smi`、24GB 统一内存、Hugepages 与 TEE/TS 固件。
+- **极致精简**：无桌面、无 Snap、无预装 Conda/CANN；约 200 个基础包，rootfs 实占约 710 MiB，空载内存约 550~580 MiB，压缩后 `.img.xz` 约 293 MB。
+- **修复原厂已知问题**：
+  - **风扇温控修复**：构建时从 `patches/pwm_patched/` 现场编译 `pwm_patched.ko`，修正原厂驱动自动调速写错 PWM 通道（通道 0 → 通道 2）导致风扇锁死 15% 的问题并重写温控曲线。
+  - **移除 `p3 /exchange` 挂载坑**：避免扩容或固件吞分区导致开机进入 emergency mode。
+  - **干净的网络与校时**：原生 `systemd-networkd` + Netplan，双 2.5GbE（`eth0`/`eth1`）自动 DHCP，`usb0` 不抢默认路由；内置 `systemd-timesyncd` 解决断电 RTC 时间回退。
+- **发行版规范**：
+  - 4 个华为驱动账户（`HwHiAiUser` / `HwSysUser` / `HwDmUser` / `HwBaseUser`）收口为不可登录服务账户，提供标准单用户 `ubuntu` / `ubuntu`（首次登录强制修改密码，已加入 `sudo` 与 NPU 设备组）。
+  - 首次开机自动扩容根分区至整张 TF 卡 / NVMe（`opiai-firstboot-resize.service`）。
+  - 首次开机自动生成独立 SSH 主机密钥（`opiai-ssh-keygen.service`）。
+- **脱离板子构建**：在任意 x86_64 Linux 上通过 Docker（`--platform linux/arm64`）一键产出，无需活板子与宿主机 `sudo`。
+
+## 前提条件
+
+- 仅适配 **7.3 Linux 固件**（不适配 OpenHarmony 7.6 固件）。
+- 宿主机已安装：`docker`、`sgdisk`（`gdisk`）、`debugfs`（`e2fsprogs`）、`xz`。
+- 先从 Orange Pi 官方网盘下载 `20250922` 版的 Ubuntu 22.04 镜像（minimal 或 desktop 均可，推荐体积更小的 `opiaipro_20t_ubuntu22.04_minimal_aarch64_20250922.img.xz`）：
+  - 官方百度网盘：https://pan.baidu.com/s/1lq4cRpjmN_zWIjsY3JgXcg?pwd=2y6m
+
+## 构建步骤
+
+```bash
+# 基本构建（使用官方 Ubuntu 源）
+./build.sh /path/to/opiaipro_20t_ubuntu22.04_minimal_aarch64_20250922.img.xz
+
+# 国内加速构建并输出 .img.xz 与 .sha256（最终镜像会自动还原为官方 Ubuntu 源）
+./build.sh /path/to/opiaipro_20t_ubuntu22.04_minimal_aarch64_20250922.img.xz --mirror ustc --compress
+```
+
+首次运行会自动将提取的驱动资产缓存到 `vendor/`，后续重打镜像可直接运行 `./build.sh --compress`。
+
+构建产物位于 `out/`：
+- `out/opiaipro_20t_ubuntu24.04_minimal_arm64.img`
+- `out/opiaipro_20t_ubuntu24.04_minimal_arm64.img.xz`（启用 `--compress` 时）
+- `out/opiaipro_20t_ubuntu24.04_minimal_arm64.img.xz.sha256`
+
+## 烧录与首次登录
+
+1. 写入 TF 卡或 NVMe SSD（替换 `/dev/sdX` 为目标设备）：
+   ```bash
+   xzcat out/opiaipro_20t_ubuntu24.04_minimal_arm64.img.xz | sudo dd of=/dev/sdX bs=4M status=progress conv=fsync
+   ```
+2. 上电开机，首次启动会自动扩容根分区并生成 SSH 主机密钥。
+3. 使用 `ssh ubuntu@<板子IP>` 登录（初始密码 `ubuntu`，首次登录会强制修改密码）。
+4. 验证 NPU 与风扇补丁：
+   ```bash
+   npu-smi info
+   dmesg | grep pwm_drv_init
+   ```
+
+## 目录结构
+
+```text
+.
+├── build.sh                         # 一键构建入口
+├── scripts/
+│   ├── extract_vendor.sh            # 从官方 .img.xz 提取引导区、驱动包与内核头文件
+│   ├── build_p2_in_container.sh     # 容器内构建 Ubuntu 24.04.5 rootfs 并现场编译 pwm_patched.ko
+│   └── assemble_img.sh              # 宿主机免 sudo 拼装镜像与 GPT 校验
+├── patches/pwm_patched/             # GPL-2.0 PWM 风扇温控修复源码
+└── rootfs-overlay/                  # 声明式系统配置（Netplan、fstab、systemd units）
+```
+
+## License
+
+- 本仓库构建脚本与配置采用 MIT License。
+- `patches/pwm_patched/` 基于华为开源内核驱动修改，延续原文件 **GPL-2.0** 协议。
+- 从官方镜像提取的华为昇腾驱动与固件资产归其原版权方所有，不随本仓库分发。

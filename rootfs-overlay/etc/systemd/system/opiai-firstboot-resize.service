@@ -1,0 +1,12 @@
+[Unit]
+Description=Expand root partition to fill storage on first boot
+After=local-fs.target
+ConditionPathExists=!/var/lib/opiai-resized
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/opiai-firstboot-resize.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

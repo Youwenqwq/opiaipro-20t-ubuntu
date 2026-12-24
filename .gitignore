@@ -1,0 +1,15 @@
+vendor/
+cache/
+out/
+*.img
+*.img.xz
+*.sha256
+*.ext4
+*.ko
+*.o
+*.mod
+*.mod.c
+*.order
+*.symvers
+.*.cmd
+.tmp_versions/

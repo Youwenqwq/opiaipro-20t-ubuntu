@@ -1,0 +1,208 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Runs inside a linux/arm64 container with /work mounted to the repository root.
+WORK="/work"
+CACHE="$WORK/cache"
+OUT="$WORK/out"
+ROOTFS="/tmp/rootfs"
+
+UBUNTU_RELEASE="${UBUNTU_RELEASE:-24.04.5}"
+UBUNTU_SERIES="${UBUNTU_SERIES:-24.04}"
+BASE_TAR="$CACHE/ubuntu-base-${UBUNTU_RELEASE}-base-arm64.tar.gz"
+BASE_URL="https://cdimage.ubuntu.com/ubuntu-base/releases/${UBUNTU_SERIES}/release/ubuntu-base-${UBUNTU_RELEASE}-base-arm64.tar.gz"
+VENDOR_TAR="$WORK/vendor/ascend-310b1-25.2.0.tar.gz"
+HEADERS_DEB="$WORK/vendor/linux-headers-linux-5.10.0_1.0_arm64.deb"
+PWM_SRC="$WORK/patches/pwm_patched"
+OVERLAY="$WORK/rootfs-overlay"
+
+cleanup() {
+    for m in dev/pts dev proc sys run; do
+        mountpoint -q "$ROOTFS/$m" 2>/dev/null && umount -lf "$ROOTFS/$m" || true
+    done
+}
+trap cleanup EXIT
+
+mkdir -p "$CACHE" "$OUT"
+
+# Install host-container build tools (curl, e2fsprogs, and gcc/make for pwm_patched.ko)
+export DEBIAN_FRONTEND=noninteractive
+if [ "${APT_MIRROR:-}" = "ustc" ]; then
+    echo "==> Using USTC mirror during build (will restore official Ubuntu sources in final image)"
+    sed -i 's|http://ports.ubuntu.com/ubuntu-ports|http://mirrors.ustc.edu.cn/ubuntu-ports|g' /etc/apt/sources.list.d/ubuntu.sources 2>/dev/null || true
+fi
+apt-get update -qq
+apt-get install -y -qq --no-install-recommends \
+    ca-certificates curl e2fsprogs gcc make libc6-dev bison flex libssl-dev kmod >/dev/null
+
+# 1. Build pwm_patched.ko from source against extracted vendor 5.10.0+ headers
+PWM_KO=""
+if [ -f "$HEADERS_DEB" ] && [ -d "$PWM_SRC" ]; then
+    echo "==> Building pwm_patched.ko from source"
+    dpkg -i "$HEADERS_DEB" >/dev/null
+    KDIR=$(ls -d /usr/src/linux-headers-* | head -n 1)
+    BUILD_PWM="/tmp/pwm_build"
+    rm -rf "$BUILD_PWM"
+    cp -a "$PWM_SRC" "$BUILD_PWM"
+    # Vendor Module.symvers lacks kallsyms_lookup_name_wrap; 5.10 requires trailing tab for empty namespace
+    printf "0x00000000\tkallsyms_lookup_name_wrap\tvmlinux\tEXPORT_SYMBOL\t\n" > "$BUILD_PWM/extra.symvers"
+    make -C "$KDIR" M="$BUILD_PWM" KBUILD_EXTRA_SYMBOLS="$BUILD_PWM/extra.symvers" modules
+    PWM_KO="$BUILD_PWM/pwm.ko"
+    ls -lh "$PWM_KO"
+fi
+
+# 2. Download and extract official Ubuntu Base rootfs
+if [ ! -f "$BASE_TAR" ]; then
+    echo "==> Downloading $BASE_URL"
+    curl -fL --retry 3 -o "$BASE_TAR" "$BASE_URL"
+fi
+
+echo "==> Extracting Ubuntu base rootfs ($UBUNTU_RELEASE)"
+rm -rf "$ROOTFS"
+mkdir -p "$ROOTFS"
+tar -xpf "$BASE_TAR" -C "$ROOTFS"
+
+cp /etc/resolv.conf "$ROOTFS/etc/resolv.conf"
+
+mount --bind /dev "$ROOTFS/dev"
+mount --bind /dev/pts "$ROOTFS/dev/pts"
+mount -t proc proc "$ROOTFS/proc"
+mount -t sysfs sysfs "$ROOTFS/sys"
+mount -t tmpfs tmpfs "$ROOTFS/run"
+
+echo "==> Installing minimal Ubuntu packages inside arm64 chroot"
+if [ "${APT_MIRROR:-}" = "ustc" ]; then
+    sed -i 's|http://ports.ubuntu.com/ubuntu-ports|http://mirrors.ustc.edu.cn/ubuntu-ports|g' "$ROOTFS/etc/apt/sources.list.d/ubuntu.sources" 2>/dev/null || true
+fi
+chroot "$ROOTFS" /usr/bin/env DEBIAN_FRONTEND=noninteractive bash -e << 'CHROOT_EOF'
+apt-get update
+apt-get install -y --no-install-recommends \
+    systemd \
+    systemd-sysv \
+    systemd-resolved \
+    systemd-timesyncd \
+    udev \
+    dbus \
+    kmod \
+    openssh-server \
+    sudo \
+    iproute2 \
+    iputils-ping \
+    ca-certificates \
+    curl \
+    libyaml-0-2 \
+    netplan.io \
+    gdisk \
+    parted \
+    e2fsprogs \
+    cloud-guest-utils \
+    vim-tiny \
+    less \
+    locales \
+    tzdata \
+    rsyslog \
+    ethtool \
+    pciutils \
+    usbutils \
+    rfkill \
+    wpasupplicant \
+    bash-completion \
+    cron \
+    procps
+
+sed -i 's/^# *en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen
+locale-gen
+update-locale LANG=en_US.UTF-8
+
+if id ubuntu >/dev/null 2>&1; then
+    userdel -r ubuntu 2>/dev/null || true
+fi
+
+# Ascend service accounts (exact UIDs/GIDs required by DaVinci driver stack)
+groupadd -g 1000 HwHiAiUser
+useradd -m -u 1000 -g 1000 -s /usr/sbin/nologin HwHiAiUser
+groupadd -g 1100 HwSysUser
+useradd -M -u 1100 -g 1100 -s /usr/sbin/nologin HwSysUser
+groupadd -g 1101 HwDmUser
+useradd -M -u 1101 -g 1101 -s /usr/sbin/nologin HwDmUser
+groupadd -g 1102 HwBaseUser
+useradd -M -u 1102 -g 1102 -s /usr/sbin/nologin HwBaseUser
+usermod -aG HwBaseUser,HwHiAiUser HwDmUser
+
+# Standard default user: ubuntu / ubuntu (force password change on first login)
+groupadd -g 1001 ubuntu
+useradd -m -u 1001 -g 1001 -s /bin/bash -G sudo,HwHiAiUser,HwBaseUser,dialout,adm ubuntu
+echo "ubuntu:ubuntu" | chpasswd
+chage -d 0 ubuntu
+passwd -l root
+
+# Remove baked SSH host keys; unique keys are generated on first boot
+rm -f /etc/ssh/ssh_host_*_key*
+
+apt-get clean
+rm -rf /var/lib/apt/lists/*
+CHROOT_EOF
+
+if [ "${APT_MIRROR:-}" = "ustc" ]; then
+    sed -i 's|http://mirrors.ustc.edu.cn/ubuntu-ports|http://ports.ubuntu.com/ubuntu-ports|g' "$ROOTFS/etc/apt/sources.list.d/ubuntu.sources" 2>/dev/null || true
+fi
+
+echo "==> Injecting Ascend 310B1 25.2.0 vendor bundle"
+mkdir -p "$ROOTFS/lib64"
+tar --numeric-owner --keep-directory-symlink -xzpf "$VENDOR_TAR" -C "$ROOTFS"
+ln -sf /lib/ld-linux-aarch64.so.1 "$ROOTFS/lib64/ld-linux-aarch64.so.1"
+chmod -R a+rX "$ROOTFS/etc/mdc"
+
+# Enforce exact Ascend daemon & config ownerships
+chown 1102:1102 "$ROOTFS/usr/bin/mdc/base-plat/process-manager/proc_launcher" "$ROOTFS/usr/bin/mdc/base-plat/aosservice/iammgr"
+chown 1000:1000 "$ROOTFS/var/slogd" "$ROOTFS/var/sklogd" "$ROOTFS/var/tsdaemon" "$ROOTFS/var/log-daemon" "$ROOTFS/var/queue_schedule" "$ROOTFS/etc/slog.conf"
+chown 1101:1101 "$ROOTFS/etc/sys_version.conf"
+chown 0:1000 "$ROOTFS/var/tsch_fw.bin"
+chmod 444 "$ROOTFS/var/tsch_fw.bin" "$ROOTFS/var/native_packages.xml"
+chmod 550 "$ROOTFS/var/teecd" "$ROOTFS/var/tlogcat" "$ROOTFS/var/slogd" "$ROOTFS/var/sklogd" "$ROOTFS/var/tsdaemon" "$ROOTFS/var/log-daemon" "$ROOTFS/var/queue_schedule"
+mkdir -p "$ROOTFS/home/HwHiAiUser/hdcd/device0"
+chown -R 1000:1000 "$ROOTFS/home/HwHiAiUser/hdcd"
+
+# Install freshly compiled pwm_patched.ko
+if [ -n "$PWM_KO" ] && [ -f "$PWM_KO" ]; then
+    mkdir -p "$ROOTFS/lib/modules/5.10.0+/extra"
+    cp "$PWM_KO" "$ROOTFS/lib/modules/5.10.0+/extra/pwm_patched.ko"
+    chmod 644 "$ROOTFS/lib/modules/5.10.0+/extra/pwm_patched.ko"
+fi
+
+echo "==> Applying declarative rootfs-overlay"
+cp -a "$OVERLAY/." "$ROOTFS/"
+chown -R 0:0 "$ROOTFS/etc/netplan" "$ROOTFS/etc/sudoers.d" "$ROOTFS/etc/ssh/sshd_config.d" \
+             "$ROOTFS/etc/systemd/system/pwm-patched.service" \
+             "$ROOTFS/etc/systemd/system/opiai-ssh-keygen.service" \
+             "$ROOTFS/etc/systemd/system/opiai-firstboot-resize.service" \
+             "$ROOTFS/usr/local/sbin/opiai-firstboot-resize.sh"
+chmod 600 "$ROOTFS/etc/netplan/01-opiai-net.yaml"
+chmod 440 "$ROOTFS/etc/sudoers.d/ascend-hwhiai"
+chmod 755 "$ROOTFS/usr/local/sbin/opiai-firstboot-resize.sh"
+
+echo "==> Enabling services and refreshing ldconfig"
+chroot "$ROOTFS" /bin/bash -e << 'CHROOT_EOF'
+ldconfig
+systemctl enable ssh.service || systemctl enable ssh.socket
+systemctl enable systemd-networkd.service
+systemctl enable systemd-resolved.service
+systemctl enable systemd-timesyncd.service
+systemctl enable start-davinci.service
+systemctl enable pwm-patched.service
+systemctl enable opiai-ssh-keygen.service
+systemctl enable opiai-firstboot-resize.service
+ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
+CHROOT_EOF
+
+cleanup
+
+ROOTFS_MB=$(du -sm "$ROOTFS" | awk '{print $1}')
+IMG_MB=$(( ((ROOTFS_MB + 350 + 3) / 4) * 4 ))
+echo "==> Rootfs size: ${ROOTFS_MB} MiB -> creating ${IMG_MB} MiB ext4 image (-E resize=1T)"
+
+rm -f "$OUT/p2.ext4"
+truncate -s "${IMG_MB}M" "$OUT/p2.ext4"
+mkfs.ext4 -q -F -L rootfs -E resize=268435456 -d "$ROOTFS" "$OUT/p2.ext4"
+e2fsck -fy "$OUT/p2.ext4" || true
+ls -lh "$OUT/p2.ext4"
