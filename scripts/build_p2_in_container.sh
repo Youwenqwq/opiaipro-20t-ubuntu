@@ -171,12 +171,7 @@ if [ -n "$PWM_KO" ] && [ -f "$PWM_KO" ]; then
 fi
 
 echo "==> Applying declarative rootfs-overlay"
-cp -a "$OVERLAY/." "$ROOTFS/"
-chown -R 0:0 "$ROOTFS/etc/netplan" "$ROOTFS/etc/sudoers.d" "$ROOTFS/etc/ssh/sshd_config.d" \
-             "$ROOTFS/etc/systemd/system/pwm-patched.service" \
-             "$ROOTFS/etc/systemd/system/opiai-ssh-keygen.service" \
-             "$ROOTFS/etc/systemd/system/opiai-firstboot-resize.service" \
-             "$ROOTFS/usr/local/sbin/opiai-firstboot-resize.sh"
+cp -r --no-preserve=ownership "$OVERLAY/." "$ROOTFS/"
 chmod 600 "$ROOTFS/etc/netplan/01-opiai-net.yaml"
 chmod 440 "$ROOTFS/etc/sudoers.d/ascend-hwhiai"
 chmod 755 "$ROOTFS/usr/local/sbin/opiai-firstboot-resize.sh"
@@ -196,6 +191,20 @@ ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
 CHROOT_EOF
 
 cleanup
+
+echo "==> Verifying critical system ownership and permissions"
+for p in / /usr /usr/local /usr/local/sbin /usr/local/Ascend /etc /etc/systemd /etc/systemd/system /lib64; do
+    owner=$(stat -c "%u:%g" "$ROOTFS$p")
+    if [ "$owner" != "0:0" ]; then
+        echo "ERROR: $p has unexpected owner $owner (expected 0:0)" >&2
+        exit 1
+    fi
+done
+sudo_mode=$(stat -c "%a" "$ROOTFS/usr/bin/sudo")
+if [ "$sudo_mode" != "4755" ]; then
+    echo "ERROR: /usr/bin/sudo has mode $sudo_mode (expected 4755)" >&2
+    exit 1
+fi
 
 ROOTFS_MB=$(du -sm "$ROOTFS" | awk '{print $1}')
 IMG_MB=$(( ((ROOTFS_MB + 350 + 3) / 4) * 4 ))
