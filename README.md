@@ -56,6 +56,15 @@
    dmesg | grep pwm_drv_init
    ```
 
+## 已知现象
+
+- **`npu-smi info` 显示 `Health: Alarm`（错误码 `0x80E3A203`）**：由于 Orange Pi AI Pro 20T 未焊接电流采样芯片，LPM 驱动读不到电流时会报告 `The function of obtaining the current is abnormal`（`Power(W)` 恒为 `0.0`），属硬件设计导致的无害误报，不影响 NPU 功能。镜像默认保持原厂告警配置不变；如需屏蔽该误报，可执行以下命令后重启：
+  ```bash
+  sudo sed -i 's/^0x80E3A203 2$/0x80E3A203 0/' /var/dms_events_conf.lst
+  sudo reboot
+  ```
+- **空载 `load average` 约 15~16**：华为闭源驱动模块中有十余个后台内核线程处于 `TASK_UNINTERRUPTIBLE`（D 态）等待，会被 Linux 计入 `load average`，实际 CPU 处于空闲状态。
+
 ## 目录结构
 
 ```text
