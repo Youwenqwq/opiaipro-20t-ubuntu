@@ -30,7 +30,7 @@ dd if="$TMP/official.img" of="$TMP/p2.ext4" bs=512 skip="$P2_START" count="$P2_S
 rm -f "$TMP/official.img"
 
 # Extract vendor kernel headers deb for building pwm_patched.ko from source
-if debugfs -R "stat /opt/linux-headers-linux-5.10.0_1.0_arm64.deb" "$TMP/p2.ext4" 2>/dev/null | grep -q "Inode:"; then
+if grep -q "Inode:" < <(debugfs -R "stat /opt/linux-headers-linux-5.10.0_1.0_arm64.deb" "$TMP/p2.ext4" 2>/dev/null); then
     echo "==> Extracting linux-headers-linux-5.10.0_1.0_arm64.deb"
     debugfs -R "dump /opt/linux-headers-linux-5.10.0_1.0_arm64.deb $VENDOR_DIR/linux-headers-linux-5.10.0_1.0_arm64.deb" "$TMP/p2.ext4" 2>/dev/null
 fi
@@ -40,7 +40,7 @@ mkdir -p "$STAGE"
 
 extract_path() {
     local p="$1"
-    if debugfs -R "stat $p" "$TMP/p2.ext4" 2>/dev/null | grep -q "Inode:"; then
+    if grep -q "Inode:" < <(debugfs -R "stat $p" "$TMP/p2.ext4" 2>/dev/null); then
         local parent
         parent=$(dirname "$p")
         mkdir -p "$STAGE$parent"
@@ -84,7 +84,7 @@ if [ -d "$STAGE/lib" ]; then
     mkdir -p "$STAGE/usr/lib"
     cp -a "$STAGE/lib/." "$STAGE/usr/lib/"
     chmod -R u+w "$STAGE/lib" 2>/dev/null || true
-    rm -rf "$STAGE/lib"
+    rm -rf "${STAGE:?}/lib"
 fi
 
 # Extract all non-standard Huawei /var files (davinci, Ascend, tsch_fw.bin, teecd, tlogcat, yamls, daemons)

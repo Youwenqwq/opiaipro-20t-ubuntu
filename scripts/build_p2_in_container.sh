@@ -40,7 +40,10 @@ PWM_KO=""
 if [ -f "$HEADERS_DEB" ] && [ -d "$PWM_SRC" ]; then
     echo "==> Building pwm_patched.ko from source"
     dpkg -i "$HEADERS_DEB" >/dev/null
-    KDIR=$(ls -d /usr/src/linux-headers-* | head -n 1)
+    shopt -s nullglob
+    header_dirs=(/usr/src/linux-headers-*)
+    shopt -u nullglob
+    KDIR="${header_dirs[0]}"
     BUILD_PWM="/tmp/pwm_build"
     rm -rf "$BUILD_PWM"
     cp -a "$PWM_SRC" "$BUILD_PWM"
@@ -171,7 +174,7 @@ if [ -n "$PWM_KO" ] && [ -f "$PWM_KO" ]; then
 fi
 
 echo "==> Applying declarative rootfs-overlay"
-cp -r --no-preserve=ownership "$OVERLAY/." "$ROOTFS/"
+cp -R --no-preserve=ownership "$OVERLAY/." "$ROOTFS/"
 chmod 600 "$ROOTFS/etc/netplan/01-opiai-net.yaml"
 chmod 440 "$ROOTFS/etc/sudoers.d/ascend-hwhiai"
 chmod 755 "$ROOTFS/usr/local/sbin/opiai-firstboot-resize.sh"

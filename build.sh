@@ -41,7 +41,7 @@ fi
 
 # 2. Ensure arm64 binfmt emulation is registered on x86_64 hosts
 if [ "$(uname -m)" != "aarch64" ]; then
-    if ! ls /proc/sys/fs/binfmt_misc/ 2>/dev/null | grep -qiE "arm64|aarch64"; then
+    if ! compgen -G "/proc/sys/fs/binfmt_misc/*arm64*" >/dev/null && ! compgen -G "/proc/sys/fs/binfmt_misc/*aarch64*" >/dev/null; then
         echo "==> Registering arm64 binfmt via tonistiigi/binfmt"
         docker run --rm --privileged tonistiigi/binfmt --install arm64
     fi
