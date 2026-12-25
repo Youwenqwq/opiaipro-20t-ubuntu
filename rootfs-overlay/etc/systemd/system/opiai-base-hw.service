@@ -2,7 +2,7 @@
 Description=Orange Pi AI Pro 20T Minimal Base Hardware Drivers (No-NPU Mode)
 DefaultDependencies=no
 After=var-log.mount local-fs.target
-Before=pwm-patched.service multi-user.target
+Before=opiai-hwmon.service multi-user.target
 Conflicts=start-davinci.service
 
 [Service]

@@ -9,7 +9,7 @@
 - **Ubuntu 24.04.5 LTS Minimal**：保留原厂 `5.10.0+` 内核与 Ascend 310B1 25.2.0 驱动栈，完整支持 `npu-smi`、24GB 统一内存、Hugepages 与 TEE/TS 固件。
 - **极致精简**：无桌面、无 Snap、无预装 Conda/CANN；约 200 个基础包，rootfs 实占约 710 MiB，空载内存约 550~580 MiB，压缩后 `.img.xz` 约 293 MB。
 - **修复原厂已知问题**：
-  - **风扇温控修复**：构建时从 `patches/pwm_patched/` 现场编译 `pwm_patched.ko`，修正原厂驱动自动调速写错 PWM 通道（通道 0 → 通道 2）导致风扇锁死 15% 的问题并重写温控曲线。
+  - **Linux 原生温度与风扇驱动 (`opiai_hwmon.ko`)**：构建时从 `patches/opiai_hwmon/` 现场编译，直接读取 LPM3 共享内存（`0x03120000`）与硬件 PWM 通道 2，暴露标准 `/sys/class/thermal/thermal_zone0/temp` 和 `/sys/class/hwmon`（`temp1..5_input`、`pwm1`、`pwm1_enable`），零华为驱动依赖、0.00 Load 占用，在 NPU 模式与纯 ARM 盒子模式下均可自动温控。
   - **移除 `p3 /exchange` 挂载坑**：避免扩容或固件吞分区导致开机进入 emergency mode。
   - **干净的网络与校时**：原生 `systemd-networkd` + Netplan，双 2.5GbE（`eth0`/`eth1`）自动 DHCP，`usb0` 不抢默认路由；内置 `systemd-timesyncd` 解决断电 RTC 时间回退。
 - **发行版规范**：
@@ -50,10 +50,11 @@
    ```
 2. 上电开机，首次启动会自动扩容根分区并生成 SSH 主机密钥。
 3. 使用 `ssh ubuntu@<板子IP>` 登录（初始密码 `ubuntu`，首次登录会强制修改密码）。
-4. 验证 NPU 与风扇补丁：
+4. 验证 NPU、原生温度与风扇驱动：
    ```bash
    npu-smi info
-   dmesg | grep pwm_drv_init
+   cat /sys/class/thermal/thermal_zone0/temp
+   dmesg | grep opiai_hwmon
    ```
 
 ## 已知现象
@@ -63,6 +64,7 @@
   sudo sed -i 's/^0x80E3A203 2$/0x80E3A203 0/' /var/dms_events_conf.lst
   sudo reboot
   ```
+- **无风扇 RPM 转速读数**：尽管开发板使用 4pin 风扇接口（原理图 `J2500` Pin 2 规划经 `D8101`/`R2521` 接入 `GPIO0_24` / `PWM0_DET`），但实板 BOM 未贴装测速路径元件（满速与拔除风扇下引脚均恒为低电平、无脉冲输入），因此 `opiai_hwmon` 仅暴露 5 路实时温度与 `pwm1` 调速接口。
 - **空载 `load average` 约 15~16**：华为闭源驱动模块中有十余个后台内核线程处于 `TASK_UNINTERRUPTIBLE`（D 态）等待，会被 Linux 计入 `load average`，实际 CPU 处于空闲状态。如果暂时不需要 NPU、想把它当纯 ARM 盒子使用，可通过内置的 `opiai-npu` 工具无损切换模式：
   ```bash
   sudo opiai-npu off && sudo reboot   # 纯 ARM 盒子模式：释放全部 4 核、可用内存 ~22 GiB、Load 降至 ~1.0、开机 ~7s
@@ -77,14 +79,14 @@
 ├── build.sh                         # 一键构建入口
 ├── scripts/
 │   ├── extract_vendor.sh            # 从官方 .img.xz 提取引导区、驱动包与内核头文件
-│   ├── build_p2_in_container.sh     # 容器内构建 Ubuntu 24.04.5 rootfs 并现场编译 pwm_patched.ko
+│   ├── build_p2_in_container.sh     # 容器内构建 Ubuntu 24.04.5 rootfs 并现场编译 opiai_hwmon.ko
 │   └── assemble_img.sh              # 宿主机免 sudo 拼装镜像与 GPT 校验
-├── patches/pwm_patched/             # GPL-2.0 PWM 风扇温控修复源码
+├── patches/opiai_hwmon/             # GPL-2.0 Linux 原生 hwmon/thermal/PWM 风扇驱动源码
 └── rootfs-overlay/                  # 声明式系统配置（Netplan、fstab、systemd units）
 ```
 
 ## License
 
 - 本仓库构建脚本与配置采用 MIT License。
-- `patches/pwm_patched/` 基于华为开源内核驱动修改，延续原文件 **GPL-2.0** 协议。
+- `patches/opiai_hwmon/` 为独立实现的 Linux 内核模块，采用 **GPL-2.0** 协议。
 - 从官方镜像提取的华为昇腾驱动与固件资产归其原版权方所有，不随本仓库分发。

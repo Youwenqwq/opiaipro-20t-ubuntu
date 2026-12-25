@@ -13,7 +13,7 @@ BASE_TAR="$CACHE/ubuntu-base-${UBUNTU_RELEASE}-base-arm64.tar.gz"
 BASE_URL="https://cdimage.ubuntu.com/ubuntu-base/releases/${UBUNTU_SERIES}/release/ubuntu-base-${UBUNTU_RELEASE}-base-arm64.tar.gz"
 VENDOR_TAR="$WORK/vendor/ascend-310b1-25.2.0.tar.gz"
 HEADERS_DEB="$WORK/vendor/linux-headers-linux-5.10.0_1.0_arm64.deb"
-PWM_SRC="$WORK/patches/pwm_patched"
+HWMON_SRC="$WORK/patches/opiai_hwmon"
 OVERLAY="$WORK/rootfs-overlay"
 
 cleanup() {
@@ -25,7 +25,7 @@ trap cleanup EXIT
 
 mkdir -p "$CACHE" "$OUT"
 
-# Install host-container build tools (curl, e2fsprogs, and gcc/make for pwm_patched.ko)
+# Install host-container build tools (curl, e2fsprogs, and gcc/make for opiai_hwmon.ko)
 export DEBIAN_FRONTEND=noninteractive
 if [ "${APT_MIRROR:-}" = "ustc" ]; then
     echo "==> Using USTC mirror during build (will restore official Ubuntu sources in final image)"
@@ -35,23 +35,21 @@ apt-get update -qq
 apt-get install -y -qq --no-install-recommends \
     ca-certificates curl e2fsprogs gcc make libc6-dev bison flex libssl-dev kmod >/dev/null
 
-# 1. Build pwm_patched.ko from source against extracted vendor 5.10.0+ headers
-PWM_KO=""
-if [ -f "$HEADERS_DEB" ] && [ -d "$PWM_SRC" ]; then
-    echo "==> Building pwm_patched.ko from source"
+# 1. Build Linux native opiai_hwmon.ko from source against extracted vendor 5.10.0+ headers
+HWMON_KO=""
+if [ -f "$HEADERS_DEB" ] && [ -d "$HWMON_SRC" ]; then
+    echo "==> Building opiai_hwmon.ko from source"
     dpkg -i "$HEADERS_DEB" >/dev/null
     shopt -s nullglob
     header_dirs=(/usr/src/linux-headers-*)
     shopt -u nullglob
     KDIR="${header_dirs[0]}"
-    BUILD_PWM="/tmp/pwm_build"
-    rm -rf "$BUILD_PWM"
-    cp -a "$PWM_SRC" "$BUILD_PWM"
-    # Vendor Module.symvers lacks kallsyms_lookup_name_wrap; 5.10 requires trailing tab for empty namespace
-    printf "0x00000000\tkallsyms_lookup_name_wrap\tvmlinux\tEXPORT_SYMBOL\t\n" > "$BUILD_PWM/extra.symvers"
-    make -C "$KDIR" M="$BUILD_PWM" KBUILD_EXTRA_SYMBOLS="$BUILD_PWM/extra.symvers" modules
-    PWM_KO="$BUILD_PWM/pwm.ko"
-    ls -lh "$PWM_KO"
+    BUILD_HWMON="/tmp/opiai_hwmon_build"
+    rm -rf "$BUILD_HWMON"
+    cp -a "$HWMON_SRC" "$BUILD_HWMON"
+    make -C "$KDIR" M="$BUILD_HWMON" modules
+    HWMON_KO="$BUILD_HWMON/opiai_hwmon.ko"
+    ls -lh "$HWMON_KO"
 fi
 
 # 2. Download and extract official Ubuntu Base rootfs
@@ -166,18 +164,18 @@ chmod 550 "$ROOTFS/var/teecd" "$ROOTFS/var/tlogcat" "$ROOTFS/var/slogd" "$ROOTFS
 mkdir -p "$ROOTFS/home/HwHiAiUser/hdcd/device0"
 chown -R 1000:1000 "$ROOTFS/home/HwHiAiUser/hdcd"
 
-# Install freshly compiled pwm_patched.ko
-if [ -n "$PWM_KO" ] && [ -f "$PWM_KO" ]; then
+# Install freshly compiled opiai_hwmon.ko
+if [ -n "$HWMON_KO" ] && [ -f "$HWMON_KO" ]; then
     mkdir -p "$ROOTFS/lib/modules/5.10.0+/extra"
-    cp "$PWM_KO" "$ROOTFS/lib/modules/5.10.0+/extra/pwm_patched.ko"
-    chmod 644 "$ROOTFS/lib/modules/5.10.0+/extra/pwm_patched.ko"
+    cp "$HWMON_KO" "$ROOTFS/lib/modules/5.10.0+/extra/opiai_hwmon.ko"
+    chmod 644 "$ROOTFS/lib/modules/5.10.0+/extra/opiai_hwmon.ko"
 fi
 
 echo "==> Applying declarative rootfs-overlay"
 cp -R --no-preserve=ownership "$OVERLAY/." "$ROOTFS/"
 chmod 600 "$ROOTFS/etc/netplan/01-opiai-net.yaml"
 chmod 440 "$ROOTFS/etc/sudoers.d/ascend-hwhiai"
-chmod 755 "$ROOTFS/usr/local/sbin/opiai-firstboot-resize.sh"
+chmod 755 "$ROOTFS/usr/local/sbin/opiai-firstboot-resize.sh" "$ROOTFS/usr/local/bin/opiai-npu"
 
 echo "==> Enabling services and refreshing ldconfig"
 chroot "$ROOTFS" /bin/bash -e << 'CHROOT_EOF'
@@ -187,7 +185,7 @@ systemctl enable systemd-networkd.service
 systemctl enable systemd-resolved.service
 systemctl enable systemd-timesyncd.service
 systemctl enable start-davinci.service
-systemctl enable pwm-patched.service
+systemctl enable opiai-hwmon.service
 systemctl enable opiai-ssh-keygen.service
 systemctl enable opiai-firstboot-resize.service
 ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf

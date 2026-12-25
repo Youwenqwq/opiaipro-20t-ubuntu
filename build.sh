@@ -47,7 +47,7 @@ if [ "$(uname -m)" != "aarch64" ]; then
     fi
 fi
 
-# 3. Build p2.ext4 (and pwm_patched.ko from source) inside a linux/arm64 container
+# 3. Build p2.ext4 (and opiai_hwmon.ko from source) inside a linux/arm64 container
 mkdir -p "$REPO_DIR/cache" "$REPO_DIR/out"
 echo "==> Building Ubuntu 24.04.5 minimal p2.ext4 inside linux/arm64 container"
 docker run --rm --privileged \

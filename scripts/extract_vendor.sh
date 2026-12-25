@@ -29,7 +29,7 @@ P2_SIZE=$(sgdisk -i 2 "$TMP/official.img" | awk '/Partition size:/ {print $3}')
 dd if="$TMP/official.img" of="$TMP/p2.ext4" bs=512 skip="$P2_START" count="$P2_SIZE" status=none
 rm -f "$TMP/official.img"
 
-# Extract vendor kernel headers deb for building pwm_patched.ko from source
+# Extract vendor kernel headers deb for building opiai_hwmon.ko from source
 if grep -q "Inode:" < <(debugfs -R "stat /opt/linux-headers-linux-5.10.0_1.0_arm64.deb" "$TMP/p2.ext4" 2>/dev/null); then
     echo "==> Extracting linux-headers-linux-5.10.0_1.0_arm64.deb"
     debugfs -R "dump /opt/linux-headers-linux-5.10.0_1.0_arm64.deb $VENDOR_DIR/linux-headers-linux-5.10.0_1.0_arm64.deb" "$TMP/p2.ext4" 2>/dev/null

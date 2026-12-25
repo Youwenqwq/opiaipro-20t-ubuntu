@@ -1,0 +1,11 @@
+[Unit]
+Description=Load Linux native hwmon/thermal/PWM fan driver (opiai_hwmon)
+After=start-davinci.service opiai-base-hw.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c "rmmod pwm 2>/dev/null || true; grep -q ^opiai_hwmon /proc/modules || insmod /lib/modules/5.10.0+/extra/opiai_hwmon.ko"
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
