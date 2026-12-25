@@ -101,7 +101,6 @@ apt-get install -y --no-install-recommends \
     less \
     locales \
     tzdata \
-    rsyslog \
     ethtool \
     pciutils \
     usbutils \
@@ -161,6 +160,7 @@ chown 1101:1101 "$ROOTFS/etc/sys_version.conf"
 chown 0:1000 "$ROOTFS/var/tsch_fw.bin"
 chmod 444 "$ROOTFS/var/tsch_fw.bin" "$ROOTFS/var/native_packages.xml"
 chmod 550 "$ROOTFS/var/teecd" "$ROOTFS/var/tlogcat" "$ROOTFS/var/slogd" "$ROOTFS/var/sklogd" "$ROOTFS/var/tsdaemon" "$ROOTFS/var/log-daemon" "$ROOTFS/var/queue_schedule"
+chmod 644 "$ROOTFS/etc/systemd/system/start-davinci.service"
 mkdir -p "$ROOTFS/home/HwHiAiUser/hdcd/device0"
 chown -R 1000:1000 "$ROOTFS/home/HwHiAiUser/hdcd"
 
