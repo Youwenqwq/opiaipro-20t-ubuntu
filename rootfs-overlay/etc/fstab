@@ -1,2 +1,2 @@
-PARTUUID=9ddd8ab1-4b44-4fbd-9f12-0f4341e9056f / ext4 defaults,noatime 0 1
+LABEL=rootfs / ext4 defaults,noatime 0 1
 tmpfs /var/log tmpfs rw,mode=0755,nodev,nosuid,noexec,size=128M 0 0

@@ -1,5 +1,7 @@
 [Unit]
 Description=Generate unique SSH host keys on first boot
+DefaultDependencies=no
+After=local-fs.target
 Before=ssh.service ssh.socket
 ConditionPathExistsGlob=!/etc/ssh/ssh_host_*_key
 
