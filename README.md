@@ -63,7 +63,12 @@
   sudo sed -i 's/^0x80E3A203 2$/0x80E3A203 0/' /var/dms_events_conf.lst
   sudo reboot
   ```
-- **空载 `load average` 约 15~16**：华为闭源驱动模块中有十余个后台内核线程处于 `TASK_UNINTERRUPTIBLE`（D 态）等待，会被 Linux 计入 `load average`，实际 CPU 处于空闲状态。
+- **空载 `load average` 约 15~16**：华为闭源驱动模块中有十余个后台内核线程处于 `TASK_UNINTERRUPTIBLE`（D 态）等待，会被 Linux 计入 `load average`，实际 CPU 处于空闲状态。如果暂时不需要 NPU、想把它当纯 ARM 盒子使用，可通过内置的 `opiai-npu` 工具无损切换模式：
+  ```bash
+  sudo opiai-npu off && sudo reboot   # 纯 ARM 盒子模式：释放全部 4 核、可用内存 ~22 GiB、Load 降至 ~1.0、开机 ~7s
+  sudo opiai-npu on  && sudo reboot   # 恢复完整 Ascend 310B1 NPU 模式
+  opiai-npu status                    # 查看当前模式、CPU 亲和性、Load 与内存
+  ```
 
 ## 目录结构
 

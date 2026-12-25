@@ -1,0 +1,14 @@
+[Unit]
+Description=Orange Pi AI Pro 20T Minimal Base Hardware Drivers (No-NPU Mode)
+DefaultDependencies=no
+After=var-log.mount local-fs.target
+Before=pwm-patched.service multi-user.target
+Conflicts=start-davinci.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/bash -c "grep -q ^sbsa_gwdt /proc/modules || insmod /var/davinci/driver/sbsa_gwdt.ko action=1; grep -q ^drv_power_off /proc/modules || insmod /var/davinci/driver/drv_power_off.ko"
+
+[Install]
+WantedBy=multi-user.target

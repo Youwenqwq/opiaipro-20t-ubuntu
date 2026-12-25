@@ -10,4 +10,4 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Run shellcheck
-        run: shellcheck -x build.sh scripts/*.sh rootfs-overlay/usr/local/sbin/*.sh
+        run: shellcheck -x build.sh scripts/*.sh rootfs-overlay/usr/local/sbin/*.sh rootfs-overlay/usr/local/bin/opiai-npu

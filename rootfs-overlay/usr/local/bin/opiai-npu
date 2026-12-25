@@ -1,0 +1,47 @@
+#!/bin/bash
+set -euo pipefail
+
+cmd="${1:-status}"
+
+case "$cmd" in
+    status)
+        davinci_en=$(systemctl is-enabled start-davinci.service 2>/dev/null || true)
+        base_en=$(systemctl is-enabled opiai-base-hw.service 2>/dev/null || true)
+        davinci_act=$(systemctl is-active start-davinci.service 2>/dev/null || true)
+        davinci_en="${davinci_en:-disabled}"
+        base_en="${base_en:-disabled}"
+        if [ "$davinci_act" = "active" ]; then
+            runtime_mode="NPU (Ascend 310B1 active)"
+        else
+            runtime_mode="Pure ARM Box (NPU disabled)"
+        fi
+        if [ "$davinci_en" = "enabled" ]; then
+            boot_mode="NPU"
+        else
+            boot_mode="Pure ARM Box"
+        fi
+        echo "Runtime mode : $runtime_mode"
+        echo "Boot mode    : $boot_mode (start-davinci=$davinci_en, opiai-base-hw=$base_en)"
+        echo "PID 1 CPUs   : $(taskset -pc 1 | awk -F': ' '{print $2}')"
+        echo "Load average : $(cut -d' ' -f1-3 /proc/loadavg)"
+        echo "D-state procs: $(ps -eo stat= | awk '/D/ {c++} END {print c+0}')"
+        echo "Memory       : $(free -h | awk '/^Mem:/ {print "used=" $3 " avail=" $7 " total=" $2}')"
+        echo "Loaded kmods : $(wc -l < /proc/modules)"
+        ;;
+    off)
+        systemctl disable start-davinci.service 2>/dev/null || true
+        systemctl enable opiai-base-hw.service
+        echo "Switched boot mode to: Pure ARM Box (NPU disabled)."
+        echo "Reboot to apply: systemctl reboot"
+        ;;
+    on)
+        systemctl disable opiai-base-hw.service 2>/dev/null || true
+        systemctl enable start-davinci.service
+        echo "Switched boot mode to: NPU (Ascend 310B1 enabled)."
+        echo "Reboot to apply (or run: systemctl start start-davinci.service)."
+        ;;
+    *)
+        echo "Usage: opiai-npu {status|on|off}" >&2
+        exit 1
+        ;;
+esac
