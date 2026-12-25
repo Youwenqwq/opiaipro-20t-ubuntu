@@ -11,3 +11,5 @@ jobs:
       - uses: actions/checkout@v4
       - name: Run shellcheck
         run: shellcheck -x build.sh scripts/*.sh rootfs-overlay/usr/local/sbin/*.sh rootfs-overlay/usr/local/bin/opiai-npu
+      - name: Check Python scripts syntax
+        run: python3 -m py_compile scripts/patch_dt_cgroupv2.py

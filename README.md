@@ -1,12 +1,12 @@
-# Orange Pi AI Pro 20T — Ubuntu 24.04 Minimal Image Builder
+# Orange Pi AI Pro 20T — Ubuntu Minimal Image Builder
 
-为 **Orange Pi AI Pro 20T（Ascend 310B1）** 构建纯净、可复现的 **Ubuntu 24.04.5 LTS（Noble）Minimal** 系统镜像。
+为 **Orange Pi AI Pro 20T（Ascend 310B1）** 构建纯净、可复现的 **Ubuntu 24.04.5 LTS（Noble）** / **Ubuntu 26.04.1 LTS（Resolute）** Minimal 系统镜像。
 
-本仓库不包含任何华为闭源二进制文件或预编译内核模块；构建脚本会直接从官方 `20250922` 镜像提取必要的底层驱动与内核头文件，并在容器内现场编译风扇修复模块。
+本仓库不包含任何华为闭源二进制文件或预编译内核模块；构建脚本会直接从官方 `20250922` 镜像提取必要的底层驱动与内核头文件，并在容器内现场编译 Linux 原生温度/风扇驱动。
 
 ## 特性
 
-- **Ubuntu 24.04.5 LTS Minimal**：保留原厂 `5.10.0+` 内核与 Ascend 310B1 25.2.0 驱动栈，完整支持 `npu-smi`、24GB 统一内存、Hugepages 与 TEE/TS 固件。
+- **双 LTS 版本支持（24.04.5 / 26.04.1）**：保留原厂 `5.10.0+` 内核与 Ascend 310B1 25.2.0 驱动栈，完整支持 `npu-smi`、CANN 9.2.5、24GB 统一内存、Hugepages 与 TEE/TS 固件。构建 26.04 时自动原位修补 `dt.img`（启用纯 `cgroup2fs` 并重算 3 段 SHA-256 校验和）。
 - **极致精简**：无桌面、无 Snap、无预装 Conda/CANN；约 200 个基础包，rootfs 实占约 710 MiB，空载内存约 550~580 MiB，压缩后 `.img.xz` 约 293 MB。
 - **修复原厂已知问题**：
   - **Linux 原生温度与风扇驱动 (`opiai_hwmon.ko`)**：构建时从 `patches/opiai_hwmon/` 现场编译，直接读取 LPM3 共享内存（`0x03120000`）与硬件 PWM 通道 2，暴露标准 `/sys/class/thermal/thermal_zone0/temp` 和 `/sys/class/hwmon`（`temp1..5_input`、`pwm1`、`pwm1_enable`），零华为驱动依赖、0.00 Load 占用，在 NPU 模式与纯 ARM 盒子模式下均可自动温控。
@@ -28,17 +28,20 @@
 ## 构建步骤
 
 ```bash
-# 基本构建（使用官方 Ubuntu 源）
+# 构建 Ubuntu 24.04.5 LTS（默认，使用官方 Ubuntu 源）
 ./build.sh /path/to/opiaipro_20t_ubuntu22.04_minimal_aarch64_20250922.img.xz
 
-# 国内加速构建并输出 .img.xz 与 .sha256（最终镜像会自动还原为官方 Ubuntu 源）
+# 国内加速构建 Ubuntu 24.04.5 LTS 并输出 .img.xz 与 .sha256（最终镜像会自动还原为官方 Ubuntu 源）
 ./build.sh /path/to/opiaipro_20t_ubuntu22.04_minimal_aarch64_20250922.img.xz --mirror ustc --compress
+
+# 构建 Ubuntu 26.04.1 LTS（自动原位修补 dt.img 启用纯 cgroup v2，已实测通过 CANN 9.2.5 + Python 3.14）
+./build.sh --release 26.04 --mirror ustc --compress
 ```
 
-首次运行会自动将提取的驱动资产缓存到 `vendor/`，后续重打镜像可直接运行 `./build.sh --compress`。
+首次运行会自动将提取的驱动资产缓存到 `vendor/`，后续重打镜像可直接省略官方镜像路径。
 
 构建产物位于 `out/`：
-- `out/opiaipro_20t_ubuntu24.04_minimal_arm64.img`
+- `out/opiaipro_20t_ubuntu24.04_minimal_arm64.img`（或 `ubuntu26.04`）
 - `out/opiaipro_20t_ubuntu24.04_minimal_arm64.img.xz`（启用 `--compress` 时）
 - `out/opiaipro_20t_ubuntu24.04_minimal_arm64.img.xz.sha256`
 
@@ -79,8 +82,9 @@
 ├── build.sh                         # 一键构建入口
 ├── scripts/
 │   ├── extract_vendor.sh            # 从官方 .img.xz 提取引导区、驱动包与内核头文件
-│   ├── build_p2_in_container.sh     # 容器内构建 Ubuntu 24.04.5 rootfs 并现场编译 opiai_hwmon.ko
-│   └── assemble_img.sh              # 宿主机免 sudo 拼装镜像与 GPT 校验
+│   ├── build_p2_in_container.sh     # 容器内构建 Ubuntu 24.04/26.04 rootfs 并现场编译 opiai_hwmon.ko
+│   ├── patch_dt_cgroupv2.py         # Ubuntu 26.04 专用：原位启用 dt.img cgroup v2 并重算 3 段 SHA-256
+│   └── assemble_img.sh              # 宿主机免 sudo 拼装镜像、动态匹配 PARTUUID 与 GPT 校验
 ├── patches/opiai_hwmon/             # GPL-2.0 Linux 原生 hwmon/thermal/PWM 风扇驱动源码
 └── rootfs-overlay/                  # 声明式系统配置（Netplan、fstab、systemd units）
 ```

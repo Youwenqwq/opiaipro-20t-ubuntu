@@ -29,7 +29,7 @@ mkdir -p "$CACHE" "$OUT"
 export DEBIAN_FRONTEND=noninteractive
 if [ "${APT_MIRROR:-}" = "ustc" ]; then
     echo "==> Using USTC mirror during build (will restore official Ubuntu sources in final image)"
-    sed -i 's|http://ports.ubuntu.com/ubuntu-ports|http://mirrors.ustc.edu.cn/ubuntu-ports|g' /etc/apt/sources.list.d/ubuntu.sources 2>/dev/null || true
+    sed -i -E 's|https?://ports\.ubuntu\.com/ubuntu-ports|http://mirrors.ustc.edu.cn/ubuntu-ports|g; s|https?://archive\.ubuntu\.com/ubuntu|http://mirrors.ustc.edu.cn/ubuntu|g' /etc/apt/sources.list.d/ubuntu.sources 2>/dev/null || true
 fi
 apt-get update -qq
 apt-get install -y -qq --no-install-recommends \
@@ -73,7 +73,7 @@ mount -t tmpfs tmpfs "$ROOTFS/run"
 
 echo "==> Installing minimal Ubuntu packages inside arm64 chroot"
 if [ "${APT_MIRROR:-}" = "ustc" ]; then
-    sed -i 's|http://ports.ubuntu.com/ubuntu-ports|http://mirrors.ustc.edu.cn/ubuntu-ports|g' "$ROOTFS/etc/apt/sources.list.d/ubuntu.sources" 2>/dev/null || true
+    sed -i -E 's|https?://ports\.ubuntu\.com/ubuntu-ports|http://mirrors.ustc.edu.cn/ubuntu-ports|g; s|https?://archive\.ubuntu\.com/ubuntu|http://mirrors.ustc.edu.cn/ubuntu|g' "$ROOTFS/etc/apt/sources.list.d/ubuntu.sources" 2>/dev/null || true
 fi
 chroot "$ROOTFS" /usr/bin/env DEBIAN_FRONTEND=noninteractive bash -e << 'CHROOT_EOF'
 apt-get update
@@ -144,7 +144,7 @@ rm -rf /var/lib/apt/lists/*
 CHROOT_EOF
 
 if [ "${APT_MIRROR:-}" = "ustc" ]; then
-    sed -i 's|http://mirrors.ustc.edu.cn/ubuntu-ports|http://ports.ubuntu.com/ubuntu-ports|g' "$ROOTFS/etc/apt/sources.list.d/ubuntu.sources" 2>/dev/null || true
+    sed -i -E 's|http://mirrors\.ustc\.edu\.cn/ubuntu-ports|http://ports.ubuntu.com/ubuntu-ports|g; s|http://mirrors\.ustc\.edu\.cn/ubuntu|http://archive.ubuntu.com/ubuntu|g' "$ROOTFS/etc/apt/sources.list.d/ubuntu.sources" 2>/dev/null || true
 fi
 
 echo "==> Injecting Ascend 310B1 25.2.0 vendor bundle"
@@ -201,9 +201,9 @@ for p in / /usr /usr/local /usr/local/sbin /usr/local/Ascend /etc /etc/systemd /
         exit 1
     fi
 done
-sudo_mode=$(stat -c "%a" "$ROOTFS/usr/bin/sudo")
+sudo_mode=$(chroot "$ROOTFS" stat -L -c "%a" /usr/bin/sudo)
 if [ "$sudo_mode" != "4755" ]; then
-    echo "ERROR: /usr/bin/sudo has mode $sudo_mode (expected 4755)" >&2
+    echo "ERROR: /usr/bin/sudo target has mode $sudo_mode (expected 4755)" >&2
     exit 1
 fi
 
