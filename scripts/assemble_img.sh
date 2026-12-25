@@ -8,12 +8,19 @@ OUT_IMG="${OUT_IMG:-$REPO_DIR/out/opiaipro_20t_ubuntu24.04_minimal_arm64.img}"
 COMPRESS="${COMPRESS:-0}"
 
 P2_START_SECTOR=561152
-P2_PARTUUID="9DDD8AB1-4B44-4FBD-9F12-0F4341E9056F"
 
 if [ ! -f "$BOOT_HEAD" ] || [ ! -f "$P2_EXT4" ]; then
     echo "Missing $BOOT_HEAD or $P2_EXT4" >&2
     exit 1
 fi
+
+# Extract exact PARTUUID expected by vendor boot_head.bin (differs between official desktop/minimal images)
+P2_PARTUUID="${P2_PARTUUID:-$(grep -aoE 'PARTUUID=[0-9a-fA-F-]+' "$BOOT_HEAD" | head -n 1 | cut -d= -f2 || true)}"
+if [ -z "$P2_PARTUUID" ]; then
+    echo "Error: failed to detect PARTUUID from $BOOT_HEAD" >&2
+    exit 1
+fi
+echo "==> Detected root PARTUUID from boot_head.bin: $P2_PARTUUID"
 
 mkdir -p "$(dirname "$OUT_IMG")"
 
