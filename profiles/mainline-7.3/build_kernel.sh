@@ -1,74 +1,48 @@
 #!/usr/bin/env bash
+# Build an Image and firmware-ready DTB. Only packaging needs the vendor template.
 set -euo pipefail
-
-# Build mainline Linux 7.3 LTS Image + DTB from Youwenqwq/linux-hi1910b
-# into out/Image-7.3 and out/hi1910b-orangepi-aipro-20t.dtb.
-
-REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-KERNEL_REPO="${LINUX_HI1910B_REPO:-https://github.com/Youwenqwq/linux-hi1910b.git}"
-KERNEL_REF="${LINUX_HI1910B_REF:-hi1910b-7.3}"
-KERNEL_SRC="${KERNEL_SRC:-$REPO_DIR/build/linux-hi1910b}"
-OUT_DIR="${OUT_DIR:-$REPO_DIR/out}"
-JOBS="${JOBS:-$(nproc)}"
-BUILDER_IMAGE="${KERNEL_DOCKER_IMAGE:-hi1910b-kernel-build:latest}"
-
-while [ $# -gt 0 ]; do
-    case "$1" in
-        --kernel-src)
-            KERNEL_SRC="$2"
-            shift 2
-            ;;
-        --kernel-ref)
-            KERNEL_REF="$2"
-            shift 2
-            ;;
-        --jobs|-j)
-            JOBS="$2"
-            shift 2
-            ;;
-        *)
-            echo "Unknown option: $1" >&2
-            exit 2
-            ;;
+profile=$(cd "$(dirname "$0")" && pwd -P)
+root=$(cd "$profile/../.." && pwd -P)
+out=${OUT_DIR:-$root/out}
+obj=${BUILD_DIR:-$root/build}/arm64/stage2
+jobs=${JOBS:-$(nproc)}
+template=
+usage() {
+    echo "Usage: $0 [--kernel-src DIR] [--kernel-ref REF] [--jobs N] [--template boot_head.bin]"
+}
+while (($#)); do
+    case $1 in
+        --kernel-src) export KERNEL_SRC=${2:?missing kernel source} ;;
+        --kernel-ref) export KERNEL_REF=${2:?missing kernel revision} ;;
+        --jobs|-j) jobs=${2:?missing job count} ;;
+        --template) template=${2:?missing template} ;;
+        -h|--help) usage; exit 0 ;;
+        *) usage >&2; exit 2 ;;
     esac
+    shift 2
 done
-
-mkdir -p "$OUT_DIR" "$REPO_DIR/build"
-
-if [ ! -d "$KERNEL_SRC/.git" ]; then
-    echo "==> Shallow cloning $KERNEL_REPO ($KERNEL_REF) into $KERNEL_SRC"
-    git clone --depth 1 --branch "$KERNEL_REF" --single-branch "$KERNEL_REPO" "$KERNEL_SRC"
+[[ $jobs =~ ^[1-9][0-9]*$ ]] || { echo 'Invalid job count' >&2; exit 2; }
+if [[ -n $template && ! -f $template ]]; then
+    echo "Missing template: $template" >&2
+    exit 1
 fi
 
-if ! docker image inspect "$BUILDER_IMAGE" >/dev/null 2>&1; then
-    echo "==> Building cross-compile container image $BUILDER_IMAGE"
-    TMP_DOCKER=$(mktemp -d)
-    trap 'rm -rf "$TMP_DOCKER"' EXIT
-    cat > "$TMP_DOCKER/Dockerfile" <<'EOF'
-FROM ubuntu:24.04
-ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends \
-    bc bison build-essential ca-certificates cpio flex gcc-aarch64-linux-gnu \
-    git kmod libelf-dev libssl-dev make python3 xz-utils \
-    && rm -rf /var/lib/apt/lists/*
-EOF
-    docker build -t "$BUILDER_IMAGE" "$TMP_DOCKER"
+mkdir -p "$obj" "$out"
+# Never mix a failed or unpackaged build with an earlier flash pair.
+rm -f "$out/kernel.sha256" "$out/kernel.rev" "$out/uimage-7.3.bin" "$out/dtimg-7.3.bin"
+src=$("$root/scripts/fetch-kernel.sh")
+revision=$(git -C "$src" rev-parse HEAD)
+epoch=${SOURCE_DATE_EPOCH:-$(git -C "$src" show -s --format=%ct "$revision")}
+echo "==> Building linux-hi1910b $revision from $src"
+KERNEL_SRC="$src" "$root/scripts/kernel-container.sh" "$obj" bash /builder/build.sh "$jobs" "$revision" "$epoch"
+
+dtb=hi1910b-orangepi-aipro-20t.dtb
+install -m 0644 "$obj/arch/arm64/boot/Image" "$out/Image-7.3"
+install -m 0644 "$obj/$dtb" "$out/$dtb"
+if [[ -n $template ]]; then
+    python3 "$profile/pack_image.py" pack-uimage --template "$template" --input "$out/Image-7.3" --output "$out/uimage-7.3.bin"
+    python3 "$profile/pack_image.py" pack-dtimg --template "$template" --input "$out/$dtb" --output "$out/dtimg-7.3.bin"
 fi
-
-mkdir -p "$REPO_DIR/build/kbuild-7.3"
-echo "==> Cross-compiling mainline Linux 7.3 Image & DTB (-j$JOBS)"
-docker run --rm \
-    --user "$(id -u):$(id -g)" \
-    -e HOME=/tmp \
-    -v "$KERNEL_SRC:/src:ro" \
-    -v "$REPO_DIR/build/kbuild-7.3:/kbuild" \
-    -v "$OUT_DIR:/out" \
-    -w /src \
-    "$BUILDER_IMAGE" bash -euo pipefail -c "
-        make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=/kbuild hi1910b_defconfig
-        make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=/kbuild -j${JOBS} Image hisilicon/hi1910b-orangepi-aipro-20t.dtb
-        cp /kbuild/arch/arm64/boot/Image /out/Image-7.3
-        cp /kbuild/arch/arm64/boot/dts/hisilicon/hi1910b-orangepi-aipro-20t.dtb /out/hi1910b-orangepi-aipro-20t.dtb
-    "
-
-ls -lh "$OUT_DIR/Image-7.3" "$OUT_DIR/hi1910b-orangepi-aipro-20t.dtb"
+printf '%s\n' "$revision" > "$out/kernel.rev"
+(cd "$out" && sha256sum Image-7.3 "$dtb" kernel.rev > kernel.sha256)
+ls -lh "$out/Image-7.3" "$out/$dtb"

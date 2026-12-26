@@ -7,7 +7,7 @@ APT_MIRROR="${APT_MIRROR:-}"
 RELEASE_SERIES="${UBUNTU_SERIES:-24.04}"
 KERNEL_PROFILE="${KERNEL_PROFILE:-vendor-5.10}"
 KERNEL_SRC="${KERNEL_SRC:-}"
-KERNEL_REF="${KERNEL_REF:-hi1910b-7.3}"
+KERNEL_REF="${KERNEL_REF:-}"
 OFFICIAL_IMG=""
 
 while [ $# -gt 0 ]; do
@@ -36,17 +36,19 @@ while [ $# -gt 0 ]; do
             ;;
         --kernel-src)
             shift
-            KERNEL_SRC="${1:-}"
+            KERNEL_SRC="${1:?--kernel-src requires a directory}"
             ;;
         --kernel-src=*)
             KERNEL_SRC="${1#*=}"
+            : "${KERNEL_SRC:?--kernel-src requires a directory}"
             ;;
         --kernel-ref)
             shift
-            KERNEL_REF="${1:-hi1910b-7.3}"
+            KERNEL_REF="${1:?--kernel-ref requires a revision}"
             ;;
         --kernel-ref=*)
             KERNEL_REF="${1#*=}"
+            : "${KERNEL_REF:?--kernel-ref requires a revision}"
             ;;
         -h|--help)
             echo "Usage: $0 [official_20250922.img.xz] [--kernel vendor-5.10|mainline-7.3] [--release 24.04|26.04] [--compress] [--mirror ustc]"
@@ -56,7 +58,7 @@ while [ $# -gt 0 ]; do
             echo "Options:"
             echo "  --kernel vendor-5.10|mainline-7.3   Kernel profile (aliases: 5.10, npu, 7.3, mainline; default: vendor-5.10)"
             echo "  --kernel-src <dir>                  Use a local linux-hi1910b checkout (mainline-7.3 only)"
-            echo "  --kernel-ref <ref>                  Git branch/tag to clone from linux-hi1910b (default: hi1910b-7.3)"
+            echo "  --kernel-ref <ref>                  Override the pinned kernel commit, or verify --kernel-src"
             echo "  --release 24.04|26.04               Ubuntu LTS series (default: 24.04)"
             echo "  --mirror ustc                       Use USTC mirror during build (restored in final image)"
             echo "  --compress                          Produce .img.xz and .sha256"
@@ -114,13 +116,10 @@ if [ "$NEED_EXTRACT" = "1" ]; then
     bash "$REPO_DIR/scripts/extract_vendor.sh" "$OFFICIAL_IMG"
 fi
 
-# 2. For mainline-7.3, build Image + DTB from Youwenqwq/linux-hi1910b
+# 2. Resolve the pinned kernel or a clean local override.
 if [ "$KERNEL_PROFILE" = "mainline-7.3" ]; then
-    KBUILD_ARGS=(--kernel-ref "$KERNEL_REF")
-    if [ -n "$KERNEL_SRC" ]; then
-        KBUILD_ARGS+=(--kernel-src "$KERNEL_SRC")
-    fi
-    bash "$REPO_DIR/profiles/mainline-7.3/build_kernel.sh" "${KBUILD_ARGS[@]}"
+    export KERNEL_SRC KERNEL_REF
+    OUT_DIR="$REPO_DIR/out" "$REPO_DIR/profiles/mainline-7.3/build_kernel.sh"
 fi
 
 # 3. Ensure arm64 binfmt emulation is registered on x86_64 hosts
