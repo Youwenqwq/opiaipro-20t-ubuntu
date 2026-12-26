@@ -41,6 +41,8 @@ PAYLOAD_OFF = OUTER_AREA_SIZE + INNER_HDR_SIZE  # 0x2100
 
 UIMG_SLOTS = (0x01000000, 0x09000000)
 DTIMG_SLOTS = (0x03800000, 0x0B800000)
+UIMG_CAPACITY = DTIMG_SLOTS[0] - UIMG_SLOTS[0]  # 40 MiB including headers
+DTIMG_CAPACITY = 4 * 1024 * 1024
 
 ARM64_MAGIC = 0x644D5241  # 'ARMd' at Image offset 0x38
 GZIP_MAGIC = b"\x1f\x8b"
@@ -526,7 +528,13 @@ def cmd_unpack_uimage(args: argparse.Namespace) -> int:
 def cmd_pack_uimage(args: argparse.Namespace) -> int:
     template_path = Path(args.template)
     template_c = load_template_container(template_path, UIMG_SLOTS[0], b"uimage")
-    raw = Path(args.input).read_bytes()
+    image = Path(args.input)
+    if image.stat().st_size + PAYLOAD_OFF > UIMG_CAPACITY:
+        raise FormatError("kernel container exceeds the 40 MiB uimage slot")
+    raw = image.read_bytes()
+    ok, desc = describe_kernel_magic(raw)
+    if not ok:
+        raise FormatError(f"not an ARM64 kernel Image: {desc}")
     result = rebuild_container(template_c, raw)
 
     summary, errors = verify_container(result, b"uimage", "packed uimage")
@@ -537,10 +545,9 @@ def cmd_pack_uimage(args: argparse.Namespace) -> int:
 
     out = Path(args.output)
     out.write_bytes(result)
-    ok, desc = describe_kernel_magic(raw)
     print(f"Packed {len(raw)}-byte input into uimage -> {out}")
     print(f"uimage container size: {len(result)} bytes (0x{len(result):x})")
-    print(f"Input magic check: {'OK' if ok else 'WARNING'} ({desc})")
+    print(f"Input magic check: OK ({desc})")
     print("Self-verify: PASS (all 3 SHA-256 hashes, lengths, magics, and payload round-trip)")
     return 0
 
@@ -639,6 +646,8 @@ def cmd_pack_dtimg(args: argparse.Namespace) -> int:
         appended = True
 
     new_hsdt = build_hsdt(old_pairs)
+    if len(new_hsdt) + PAYLOAD_OFF > DTIMG_CAPACITY:
+        raise FormatError("device tree container exceeds the 4 MiB dtimg slot")
     result = rebuild_container(template_c, new_hsdt)
 
     # Self-verify container hashes, lengths, HSDT structure, and round-trip DTB payloads.
