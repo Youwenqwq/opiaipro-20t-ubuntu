@@ -138,6 +138,7 @@ if [ "$KERNEL_PROFILE" = "vendor-5.10" ]; then
     useradd -m -u 1001 -g 1001 -s /bin/bash -G sudo,HwHiAiUser,HwBaseUser,dialout,adm ubuntu
 else
     # Clean mainline rootfs: standard ubuntu user with media/GPU groups, zero Huawei accounts
+    apt-get install -y --no-install-recommends alsa-utils iw v4l-utils
     groupadd -g 1000 ubuntu
     useradd -m -u 1000 -g 1000 -s /bin/bash -G sudo,audio,video,render,input,dialout,adm ubuntu
 fi
@@ -197,6 +198,7 @@ elif [ "$KERNEL_PROFILE" = "mainline-7.3" ]; then
     echo "==> Installing ALSA UCM2 profile (hi1910b)"
     mkdir -p "$ROOTFS/usr/share/alsa/ucm2/conf.d/hi1910b"
     cp -R --no-preserve=ownership "$PROFILE_DIR/userspace/alsa-ucm2/hi1910b/." "$ROOTFS/usr/share/alsa/ucm2/conf.d/hi1910b/"
+    install -m 0755 "$WORK/tests/board-smoke.sh" "$ROOTFS/usr/local/sbin/hi1910b-smoke"
 
     echo "==> Installing Realtek firmware from upstream linux-firmware (r8169, rtw88, btrtl)"
     FW_BASE_URL="https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain"
@@ -229,6 +231,9 @@ systemctl enable opiai-firstboot-resize.service
 if [ "$KERNEL_PROFILE" = "vendor-5.10" ]; then
     systemctl enable start-davinci.service
     systemctl enable opiai-hwmon.service
+else
+    # Built-in cfg80211 requests regulatory.db before the rootfs is mounted.
+    systemctl enable opiai-regdb.service
 fi
 ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
 CHROOT_EOF

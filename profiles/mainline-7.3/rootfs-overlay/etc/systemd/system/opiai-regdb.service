@@ -1,0 +1,14 @@
+[Unit]
+Description=Load the signed wireless regulatory database after mounting root
+DefaultDependencies=no
+After=local-fs.target
+Wants=network-pre.target
+Before=network-pre.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/iw reg reload
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
