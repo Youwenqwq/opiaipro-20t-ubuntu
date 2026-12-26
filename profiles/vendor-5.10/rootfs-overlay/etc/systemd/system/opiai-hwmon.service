@@ -1,6 +1,6 @@
 [Unit]
 Description=Load Linux native hwmon/thermal/PWM fan driver (opiai_hwmon)
-ConditionPathExists=!/sys/bus/platform/devices/hi1910b-hwmon
+ConditionKernelVersion=5.10.0+
 After=start-davinci.service opiai-base-hw.service
 
 [Service]
