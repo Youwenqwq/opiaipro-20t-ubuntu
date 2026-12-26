@@ -4,12 +4,26 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
-  shellcheck:
+  lint:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Run shellcheck
-        run: shellcheck -x build.sh scripts/*.sh profiles/mainline-7.3/*.sh rootfs-overlay/usr/local/sbin/*.sh profiles/vendor-5.10/rootfs-overlay/usr/local/bin/opiai-npu
+        run: |
+          shellcheck -x build.sh scripts/*.sh docker/kernel/*.sh tests/*.sh \
+            profiles/mainline-7.3/*.sh rootfs-overlay/usr/local/sbin/*.sh \
+            profiles/vendor-5.10/rootfs-overlay/usr/local/bin/opiai-npu
       - name: Check Python scripts syntax
-        run: python3 -m py_compile scripts/patch_dt_cgroupv2.py profiles/mainline-7.3/pack_image.py
+        run: |
+          python3 -m py_compile scripts/patch_dt_cgroupv2.py profiles/mainline-7.3/pack_image.py
+      - name: Build pinned Image and DTB without firmware
+        env:
+          GIT_TERMINAL_PROMPT: 0
+        run: |
+          ./profiles/mainline-7.3/build_kernel.sh
+          cmp profiles/mainline-7.3/kernel.rev out/kernel.rev
+          (cd out && sha256sum -c kernel.sha256)
