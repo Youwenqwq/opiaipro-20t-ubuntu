@@ -30,6 +30,9 @@ if [ -z "$P2_PARTUUID" ]; then
 fi
 echo "==> Detected root PARTUUID from boot_head.bin: $P2_PARTUUID"
 
+# Also check separately supplied filesystems before replacing any image.
+e2fsck -fn "$P2_EXT4"
+
 mkdir -p "$(dirname "$OUT_IMG")"
 
 P2_BYTES=$(stat -c%s "$P2_EXT4")
@@ -41,13 +44,25 @@ BOOT_HEAD_SRC="$BOOT_HEAD"
 BOOT_HEAD_TMP=""
 
 if [ "$KERNEL_PROFILE" = "mainline-7.3" ]; then
-    IMAGE_73="${IMAGE_73:-$REPO_DIR/out/Image-7.3}"
-    DTB_73="${DTB_73:-$REPO_DIR/out/hi1910b-orangepi-aipro-20t.dtb}"
+    out=$REPO_DIR/out
+    IMAGE_73=$out/Image-7.3
+    DTB_73=$out/hi1910b-orangepi-aipro-20t.dtb
     PACK_PY="$REPO_DIR/profiles/mainline-7.3/pack_image.py"
-    if [ ! -f "$IMAGE_73" ] || [ ! -f "$DTB_73" ]; then
-        echo "Missing $IMAGE_73 or $DTB_73 for mainline-7.3 assembly" >&2
+    if ! "$REPO_DIR/scripts/image-revision.sh" | cmp -s "$out/image.rev" -; then
+        echo "Image builder changed; rebuild the mainline image." >&2
         exit 1
     fi
+    # Check the exact expected set, not just the entries left in a manifest.
+    if ! (cd "$out" && sha256sum "${IMAGE_73##*/}" "${DTB_73##*/}" kernel.rev) | cmp -s "$out/kernel.sha256" -; then
+        echo "Kernel or DTB checksum mismatch; rebuild the kernel pair." >&2
+        exit 1
+    fi
+    for marker in image.rev kernel.rev kernel.sha256; do
+        if ! debugfs -R "cat /usr/share/hi1910b/$marker" "$P2_EXT4" 2>/dev/null | cmp -s "$out/$marker" -; then
+            echo "Rootfs $marker mismatch; rebuild the mainline rootfs." >&2
+            exit 1
+        fi
+    done
     echo "==> Packing mainline Linux 7.3 Image & DTB into primary boot slots (backup slot untouched)"
     UIMG_TMP="$REPO_DIR/out/uimage-mainline.bin"
     DTIMG_TMP="$REPO_DIR/out/dtimg-mainline.bin"
@@ -58,6 +73,8 @@ if [ "$KERNEL_PROFILE" = "mainline-7.3" ]; then
     cp "$BOOT_HEAD" "$BOOT_HEAD_TMP"
     dd if="$UIMG_TMP"  of="$BOOT_HEAD_TMP" bs=1M seek=16 conv=notrunc status=none
     dd if="$DTIMG_TMP" of="$BOOT_HEAD_TMP" bs=1M seek=56 conv=notrunc status=none
+    python3 "$PACK_PY" verify "$BOOT_HEAD_TMP"
+    cmp -i $((144 * 1024 * 1024)) -n $((44 * 1024 * 1024)) "$BOOT_HEAD" "$BOOT_HEAD_TMP"
     rm -f "$UIMG_TMP" "$DTIMG_TMP"
     BOOT_HEAD_SRC="$BOOT_HEAD_TMP"
 elif [ "$PATCH_CGROUP_V2" = "1" ]; then

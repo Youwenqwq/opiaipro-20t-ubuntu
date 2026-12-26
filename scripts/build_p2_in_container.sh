@@ -197,6 +197,8 @@ elif [ "$KERNEL_PROFILE" = "mainline-7.3" ]; then
     mkdir -p "$ROOTFS/usr/share/alsa/ucm2/conf.d/hi1910b"
     cp -R --no-preserve=ownership "$PROFILE_DIR/userspace/alsa-ucm2/hi1910b/." "$ROOTFS/usr/share/alsa/ucm2/conf.d/hi1910b/"
     install -m 0755 "$WORK/tests/board-smoke.sh" "$ROOTFS/usr/local/sbin/hi1910b-smoke"
+    install -d "$ROOTFS/usr/share/hi1910b"
+    install -m 0644 "$OUT"/{image.rev,kernel.rev,kernel.sha256} "$ROOTFS/usr/share/hi1910b/"
 
     echo "==> Installing Realtek firmware from upstream linux-firmware (r8169, rtw88, btrtl)"
     FW_BASE_URL="https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain"
@@ -269,5 +271,6 @@ echo "==> Rootfs size: ${ROOTFS_MB} MiB -> creating ${IMG_MB} MiB ext4 image (-E
 rm -f "$OUT/p2.ext4"
 truncate -s "${IMG_MB}M" "$OUT/p2.ext4"
 mkfs.ext4 -q -F -L rootfs -E resize=268435456 -d "$ROOTFS" "$OUT/p2.ext4"
-e2fsck -fy "$OUT/p2.ext4" || true
+# Directory optimization can return 1 (corrected); never ignore fatal errors.
+e2fsck -fy "$OUT/p2.ext4" || { rc=$?; (( rc == 1 )) || exit "$rc"; }
 ls -lh "$OUT/p2.ext4"

@@ -118,8 +118,10 @@ fi
 
 # 2. Resolve the pinned kernel or a clean local override.
 if [ "$KERNEL_PROFILE" = "mainline-7.3" ]; then
+    image_rev=$("$REPO_DIR/scripts/image-revision.sh")
     export KERNEL_SRC KERNEL_REF
     OUT_DIR="$REPO_DIR/out" "$REPO_DIR/profiles/mainline-7.3/build_kernel.sh"
+    printf '%s\n' "$image_rev" > "$REPO_DIR/out/image.rev"
 fi
 
 # 3. Ensure arm64 binfmt emulation is registered on x86_64 hosts
