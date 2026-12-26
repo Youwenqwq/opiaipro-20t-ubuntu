@@ -147,8 +147,6 @@ echo "ubuntu:ubuntu" | chpasswd
 chage -d 0 ubuntu
 passwd -l root
 
-rm -f /etc/ssh/ssh_host_*_key*
-
 apt-get clean
 rm -rf /var/lib/apt/lists/*
 CHROOT_EOF
@@ -236,6 +234,12 @@ else
     systemctl enable opiai-regdb.service
 fi
 ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
+
+# Package installation creates host identities. PID 1 also checks the
+# D-Bus ID when /etc/machine-id is empty, so don't ship a second copy.
+: > /etc/machine-id
+ln -sf /etc/machine-id /var/lib/dbus/machine-id
+rm -f /etc/ssh/ssh_host_*_key*
 CHROOT_EOF
 
 cleanup
