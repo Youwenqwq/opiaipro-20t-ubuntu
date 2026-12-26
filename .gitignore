@@ -1,6 +1,9 @@
 vendor/
 cache/
+build/
 out/
+__pycache__/
+*.pyc
 *.img
 *.img.xz
 *.sha256

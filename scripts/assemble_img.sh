@@ -2,12 +2,19 @@
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+KERNEL_PROFILE="${KERNEL_PROFILE:-vendor-5.10}"
 UBUNTU_SERIES="${UBUNTU_SERIES:-24.04}"
 PATCH_CGROUP_V2="${PATCH_CGROUP_V2:-0}"
 BOOT_HEAD="${BOOT_HEAD:-$REPO_DIR/vendor/boot_head.bin}"
 P2_EXT4="${P2_EXT4:-$REPO_DIR/out/p2.ext4}"
-OUT_IMG="${OUT_IMG:-$REPO_DIR/out/opiaipro_20t_ubuntu${UBUNTU_SERIES}_minimal_arm64.img}"
 COMPRESS="${COMPRESS:-0}"
+
+if [ "$KERNEL_PROFILE" = "mainline-7.3" ]; then
+    DEFAULT_OUT="$REPO_DIR/out/opiaipro_20t_ubuntu${UBUNTU_SERIES}_linux7.3_arm64.img"
+else
+    DEFAULT_OUT="$REPO_DIR/out/opiaipro_20t_ubuntu${UBUNTU_SERIES}_minimal_arm64.img"
+fi
+OUT_IMG="${OUT_IMG:-$DEFAULT_OUT}"
 
 P2_START_SECTOR=561152
 
@@ -16,7 +23,6 @@ if [ ! -f "$BOOT_HEAD" ] || [ ! -f "$P2_EXT4" ]; then
     exit 1
 fi
 
-# Extract exact PARTUUID expected by vendor boot_head.bin (differs between official desktop/minimal images)
 P2_PARTUUID="${P2_PARTUUID:-$(grep -aoE 'PARTUUID=[0-9a-fA-F-]+' "$BOOT_HEAD" | head -n 1 | cut -d= -f2 || true)}"
 if [ -z "$P2_PARTUUID" ]; then
     echo "Error: failed to detect PARTUUID from $BOOT_HEAD" >&2
@@ -33,7 +39,28 @@ TOTAL_BYTES=$(( TOTAL_SECTORS * 512 ))
 
 BOOT_HEAD_SRC="$BOOT_HEAD"
 BOOT_HEAD_TMP=""
-if [ "$PATCH_CGROUP_V2" = "1" ]; then
+
+if [ "$KERNEL_PROFILE" = "mainline-7.3" ]; then
+    IMAGE_73="${IMAGE_73:-$REPO_DIR/out/Image-7.3}"
+    DTB_73="${DTB_73:-$REPO_DIR/out/hi1910b-orangepi-aipro-20t.dtb}"
+    PACK_PY="$REPO_DIR/profiles/mainline-7.3/pack_image.py"
+    if [ ! -f "$IMAGE_73" ] || [ ! -f "$DTB_73" ]; then
+        echo "Missing $IMAGE_73 or $DTB_73 for mainline-7.3 assembly" >&2
+        exit 1
+    fi
+    echo "==> Packing mainline Linux 7.3 Image & DTB into primary boot slots (backup slot untouched)"
+    UIMG_TMP="$REPO_DIR/out/uimage-mainline.bin"
+    DTIMG_TMP="$REPO_DIR/out/dtimg-mainline.bin"
+    python3 "$PACK_PY" pack-uimage --template "$BOOT_HEAD" --input "$IMAGE_73" --output "$UIMG_TMP"
+    python3 "$PACK_PY" pack-dtimg  --template "$BOOT_HEAD" --input "$DTB_73"   --output "$DTIMG_TMP"
+
+    BOOT_HEAD_TMP="$REPO_DIR/out/boot_head_mainline.bin"
+    cp "$BOOT_HEAD" "$BOOT_HEAD_TMP"
+    dd if="$UIMG_TMP"  of="$BOOT_HEAD_TMP" bs=1M seek=16 conv=notrunc status=none
+    dd if="$DTIMG_TMP" of="$BOOT_HEAD_TMP" bs=1M seek=56 conv=notrunc status=none
+    rm -f "$UIMG_TMP" "$DTIMG_TMP"
+    BOOT_HEAD_SRC="$BOOT_HEAD_TMP"
+elif [ "$PATCH_CGROUP_V2" = "1" ]; then
     echo "==> Patching dt.img bootargs for cgroup v2 (Ubuntu ${UBUNTU_SERIES})"
     BOOT_HEAD_TMP="$REPO_DIR/out/boot_head_cgroupv2.bin"
     python3 "$REPO_DIR/scripts/patch_dt_cgroupv2.py" "$BOOT_HEAD" "$BOOT_HEAD_TMP"

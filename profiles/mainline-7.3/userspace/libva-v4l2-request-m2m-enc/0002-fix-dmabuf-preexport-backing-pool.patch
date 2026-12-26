@@ -1,0 +1,340 @@
+diff --git a/src/context.c b/src/context.c
+index ad31ed2..e6a9d34 100644
+--- a/src/context.c
++++ b/src/context.c
+@@ -690,27 +690,40 @@ static bool backing_matches_capture(const struct v4l2r_context *ctx,
+ }
+ 
+ /*
+- * DMABUF mode: point CAPTURE buffer |index| at the surface's standalone
+- * backing, so the decoder writes into the very dma-buf the client already
+- * exported. A surface without backing gets one allocated (a recycled
+- * buffer could keep its old memory, but a fresh backing keeps every
+- * surface's export stable and independent of buffer recycling).
++ * DMABUF mode: point CAPTURE buffer |index| at the memory backing |surface|'s
++ * export, so the decoder writes into the very dma-buf a pre-exporting client
++ * already imported. A surface that has no pre-exported backing of its own
++ * uses the CAPTURE slot's own cached pool backing (allocated once in the
++ * negotiated CAPTURE layout and recycled across surfaces that reuse this
++ * slot), instead of allocating fresh per-surface CMA on a throwaway fd for
++ * every VASurfaceID that ever touches a DMABUF-mode context.
+  */
+ static int capture_attach_backing(struct v4l2r_context *ctx, int index,
+ 				  struct v4l2r_surface *surface)
+ {
+ 	struct v4l2r_capture_buffer *capture = &ctx->captures[index];
+-	struct v4l2r_surface_backing *backing;
++	struct v4l2r_surface_backing *backing = surface->backing;
+ 
+-	if (!surface->backing &&
+-	    v4l2r_surface_alloc_backing(ctx->drv, surface) != VA_STATUS_SUCCESS) {
+-		v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_ERROR, V4L2R_DIAG_ALLOCATION,
+-			   "backing-alloc", -ENOMEM,
+-			   "failed to allocate dma-buf backing for surface 0x%08x",
+-			   surface->id);
+-		return -ENOMEM;
++	if (!backing) {
++		if (capture->pool_backing &&
++		    !backing_matches_capture(ctx, capture->pool_backing)) {
++			v4l2r_backing_free(capture->pool_backing);
++			capture->pool_backing = NULL;
++		}
++		if (!capture->pool_backing &&
++		    v4l2r_context_alloc_backing(ctx,
++						&capture->pool_backing) !=
++		    VA_STATUS_SUCCESS) {
++			capture->pool_backing = NULL;
++			v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_ERROR,
++				   V4L2R_DIAG_ALLOCATION,
++				   "backing-alloc", -ENOMEM,
++				   "failed to allocate pooled dma-buf backing "
++				   "for CAPTURE buffer %d", index);
++			return -ENOMEM;
++		}
++		backing = capture->pool_backing;
+ 	}
+-	backing = surface->backing;
+ 
+ 	if (!backing_matches_capture(ctx, backing)) {
+ 		v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_ERROR, V4L2R_DIAG_CLIENT,
+@@ -883,22 +896,31 @@ static int capture_buffer_bind(struct v4l2r_context *ctx,
+ 
+ void v4l2r_context_release_capture(struct v4l2r_context *ctx, int index)
+ {
++	struct v4l2r_surface *surface;
++	unsigned int free_count;
++
+ 	if (index < 0 || index >= (int)ctx->nb_captures)
+ 		return;
+ 
+ 	/* Only owned buffers transition to free; ignore an already-free one. */
+-	if (!ctx->captures[index].surface)
++	surface = ctx->captures[index].surface;
++	if (!surface)
+ 		return;
+ 
+ 	/* Orphan the buffer for later recycling. It keeps its last_ref_seq so
+ 	 * a future decode that recycles it still waits out any frame that
+-	 * referenced its contents. */
++	 * referenced its contents. Release this slot's dma-buf fds and mappings
++	 * right now: otherwise every orphaned CAPTURE slot pins the last
++	 * surface's CMA memory (via capture_attach_backing's dup'd fds) even
++	 * after the surface and its standalone backing are destroyed. Keep only
++	 * slot-owned pool_backing cached for future slot occupants. */
++	free_count = ctx->free_count + 1;
++	capture_buffer_cleanup(ctx, &ctx->captures[index]);
++	free_list_push(ctx, index);
++
+ 	v4l2r_trace("release surface 0x%08x, orphan CAPTURE buffer #%d "
+ 		  "(free list now %u)\n",
+-		  ctx->captures[index].surface->id, index, ctx->free_count + 1);
+-	ctx->captures[index].surface->capture_index = -1;
+-	ctx->captures[index].surface = NULL;
+-	free_list_push(ctx, index);
++		  surface->id, index, free_count);
+ }
+ 
+ VAStatus v4l2r_flush_surface(struct v4l2r_surface *surface)
+@@ -1012,12 +1034,13 @@ VAStatus v4l2r_context_bind_surface(struct v4l2r_context *ctx,
+ 	}
+ 
+ 	/* The decode context provides the real storage now; drop any
+-	 * standalone backing from pre-decode export probing. With a
+-	 * conversion chain the backing IS the presented storage - keep it
+-	 * (v4l2r_surface_convert_backing replaces a mismatched one). In
+-	 * DMABUF mode the backing IS the CAPTURE buffer's memory, keep it
+-	 * too (the buffer holds its own fds, so this only affects the
+-	 * client-visible export, which must stay stable). */
++	 * standalone backing from pre-decode export probing in MMAP mode.
++	 * With a conversion chain the backing IS the presented storage - keep
++	 * it (v4l2r_surface_convert_backing replaces a mismatched one). In
++	 * DMABUF mode a pre-exported backing stays attached to its surface
++	 * (and capture->dmabuf_fd holds dup'd refs to the same memory), while
++	 * surfaces without one use the slot's pool_backing and have no
++	 * surface->backing to free. */
+ 	if (!ctx->conv && ctx->capture_memory != V4L2_MEMORY_DMABUF)
+ 		v4l2r_surface_free_backing(surface);
+ 
+@@ -1406,6 +1429,8 @@ VAStatus v4l2r_DestroyContext(VADriverContextP va_ctx, VAContextID context_id)
+ 	for (unsigned int i = 0; i < ctx->nb_captures; i++) {
+ 		preserve_capture(ctx, i);
+ 		capture_buffer_cleanup(ctx, &ctx->captures[i]);
++		v4l2r_backing_free(ctx->captures[i].pool_backing);
++		ctx->captures[i].pool_backing = NULL;
+ 	}
+ 
+ 	/* Detach surfaces that were attached but never bound. */
+diff --git a/src/image.c b/src/image.c
+index 493ada6..b9ba211 100644
+--- a/src/image.c
++++ b/src/image.c
+@@ -150,6 +150,7 @@ VAStatus v4l2r_DeriveImage(VADriverContextP va_ctx, VASurfaceID surface_id,
+ 	VAImageID image_id;
+ 	VABufferID buffer_id;
+ 	VAStatus status;
++	bool temp_backing;
+ 
+ 	if (!image)
+ 		return VA_STATUS_ERROR_INVALID_PARAMETER;
+@@ -163,22 +164,45 @@ VAStatus v4l2r_DeriveImage(VADriverContextP va_ctx, VASurfaceID surface_id,
+ 	if (status != VA_STATUS_SUCCESS)
+ 		return status;
+ 
++	/* Track a standalone backing we are about to create purely to describe
++	 * and map an image for an unbound surface. Once buffer->data is mmap()ed
++	 * below, the mapping itself holds the dma-buf alive independently of
++	 * backing->dmabuf_fd. Do NOT leave such driver-internal probe backing
++	 * attached to the surface afterwards: FFmpeg's vaapi_frames_init() probes
++	 * every pool (including 4K decode pools) with vaDeriveImage() before the
++	 * first decode, and a leftover surface->backing would make
++	 * capture_buffer_bind() mistake that probe for a client early export and
++	 * switch the whole decode queue to V4L2_MEMORY_DMABUF (allocating one
++	 * standalone CMA buffer per VASurfaceID via throwaway device opens).
++	 * Client-owned backing that already existed (PutImage, earlier export)
++	 * is kept untouched. */
++	temp_backing = !surface->backing &&
++		       !(surface->ctx && surface->ctx->conv);
++
+ 	status = v4l2r_surface_view(drv, surface, false, &view);
+ 	if (status != VA_STATUS_SUCCESS)
+ 		return status;
+ 
+-	if (!view.info->linear || !view.info->va_fourcc)
++	if (!view.info->linear || !view.info->va_fourcc) {
++		if (temp_backing)
++			v4l2r_surface_free_backing(surface);
+ 		return VA_STATUS_ERROR_OPERATION_FAILED;
++	}
+ 
+ 	/* Zero-copy is only possible when luma and chroma share one plane. */
+-	if (view.nb_planes != 1)
++	if (view.nb_planes != 1) {
++		if (temp_backing)
++			v4l2r_surface_free_backing(surface);
+ 		return VA_STATUS_ERROR_OPERATION_FAILED;
++	}
+ 
+ 	pthread_mutex_lock(&drv->mutex);
+ 	image_id = v4l2r_handles_alloc(&drv->images, sizeof(*image_object));
+ 	image_object = V4L2R_IMAGE(drv, image_id);
+ 	if (!image_object) {
+ 		pthread_mutex_unlock(&drv->mutex);
++		if (temp_backing)
++			v4l2r_surface_free_backing(surface);
+ 		return VA_STATUS_ERROR_ALLOCATION_FAILED;
+ 	}
+ 
+@@ -187,6 +211,8 @@ VAStatus v4l2r_DeriveImage(VADriverContextP va_ctx, VASurfaceID surface_id,
+ 	if (!buffer) {
+ 		v4l2r_handles_free(&drv->images, image_id);
+ 		pthread_mutex_unlock(&drv->mutex);
++		if (temp_backing)
++			v4l2r_surface_free_backing(surface);
+ 		return VA_STATUS_ERROR_ALLOCATION_FAILED;
+ 	}
+ 	pthread_mutex_unlock(&drv->mutex);
+@@ -219,6 +245,8 @@ VAStatus v4l2r_DeriveImage(VADriverContextP va_ctx, VASurfaceID surface_id,
+ 		v4l2r_handles_free(&drv->buffers, buffer_id);
+ 		v4l2r_handles_free(&drv->images, image_id);
+ 		pthread_mutex_unlock(&drv->mutex);
++		if (temp_backing)
++			v4l2r_surface_free_backing(surface);
+ 		return status;
+ 	}
+ 
+@@ -234,6 +262,8 @@ VAStatus v4l2r_DeriveImage(VADriverContextP va_ctx, VASurfaceID surface_id,
+ 		v4l2r_handles_free(&drv->buffers, buffer_id);
+ 		v4l2r_handles_free(&drv->images, image_id);
+ 		pthread_mutex_unlock(&drv->mutex);
++		if (temp_backing)
++			v4l2r_surface_free_backing(surface);
+ 		return VA_STATUS_ERROR_OPERATION_FAILED;
+ 	}
+ 	buffer->derived = true;
+@@ -246,6 +276,9 @@ VAStatus v4l2r_DeriveImage(VADriverContextP va_ctx, VASurfaceID surface_id,
+ 	surface->image_refs++;
+ 	pthread_mutex_unlock(&drv->mutex);
+ 
++	if (temp_backing)
++		v4l2r_surface_free_backing(surface);
++
+ 	return VA_STATUS_SUCCESS;
+ }
+ 
+diff --git a/src/surface.c b/src/surface.c
+index fa18496..2277446 100644
+--- a/src/surface.c
++++ b/src/surface.c
+@@ -348,10 +348,8 @@ VAStatus v4l2r_surface_ready(struct v4l2r_surface *surface)
+ 
+ /* --- standalone surface backing --- */
+ 
+-void v4l2r_surface_free_backing(struct v4l2r_surface *surface)
++void v4l2r_backing_free(struct v4l2r_surface_backing *backing)
+ {
+-	struct v4l2r_surface_backing *backing = surface->backing;
+-
+ 	if (!backing)
+ 		return;
+ 
+@@ -363,6 +361,11 @@ void v4l2r_surface_free_backing(struct v4l2r_surface *surface)
+ 	}
+ 
+ 	free(backing);
++}
++
++void v4l2r_surface_free_backing(struct v4l2r_surface *surface)
++{
++	v4l2r_backing_free(surface->backing);
+ 	surface->backing = NULL;
+ }
+ 
+@@ -449,13 +452,14 @@ static void probe_set_bit_depth(int fd, uint32_t coded, uint32_t pixelformat,
+  * instance, and the exported dma-bufs keep the memory alive after close.
+  */
+ static VAStatus backing_alloc(struct v4l2r_driver *drv,
+-			      struct v4l2r_surface *surface,
++			      struct v4l2r_surface_backing **out_backing,
+ 			      uint32_t width, uint32_t height,
+ 			      uint32_t pixelformat)
+ {
+ 	struct v4l2r_surface_backing *backing;
+ 	bool saw_enomem = false;
+ 
++	*out_backing = NULL;
+ 	backing = calloc(1, sizeof(*backing));
+ 	if (!backing)
+ 		return VA_STATUS_ERROR_ALLOCATION_FAILED;
+@@ -652,7 +656,7 @@ static VAStatus backing_alloc(struct v4l2r_driver *drv,
+ 		backing->pixelformat = pixelformat;
+ 		close(fd);
+ 
+-		surface->backing = backing;
++		*out_backing = backing;
+ 		return VA_STATUS_SUCCESS;
+ 
+ next:
+@@ -686,7 +690,7 @@ VAStatus v4l2r_surface_alloc_backing(struct v4l2r_driver *drv,
+ #endif
+ 	}
+ 
+-	VAStatus status = backing_alloc(drv, surface, surface->width,
++	VAStatus status = backing_alloc(drv, &surface->backing, surface->width,
+ 					surface->height, pixelformat);
+ 	/* Only fall back to an encoder OUTPUT queue when no decoder can supply
+ 	 * CAPTURE backing at all, so decode-surface error semantics are unchanged. */
+@@ -695,6 +699,17 @@ VAStatus v4l2r_surface_alloc_backing(struct v4l2r_driver *drv,
+ 	return status;
+ }
+ 
++VAStatus v4l2r_context_alloc_backing(struct v4l2r_context *ctx,
++				     struct v4l2r_surface_backing **out)
++{
++	const struct v4l2_format *fmt = &ctx->capture_format;
++
++	return backing_alloc(ctx->drv, out,
++			     v4l2r_format_width(fmt),
++			     v4l2r_format_height(fmt),
++			     v4l2r_format_pixelformat(fmt));
++}
++
+ /*
+  * Backing used as the destination of the format converter: NV12 with the
+  * exact layout of the converter's CAPTURE format. Kept (not replaced by
+@@ -724,8 +739,8 @@ VAStatus v4l2r_surface_convert_backing(struct v4l2r_driver *drv,
+ 	if (surface->backing)
+ 		return VA_STATUS_SUCCESS;
+ 
+-	status = backing_alloc(drv, surface, pix_mp->width, pix_mp->height,
+-			       V4L2_PIX_FMT_NV12);
++	status = backing_alloc(drv, &surface->backing, pix_mp->width,
++			       pix_mp->height, V4L2_PIX_FMT_NV12);
+ 	if (status != VA_STATUS_SUCCESS)
+ 		return status;
+ 
+diff --git a/src/v4l2_request.h b/src/v4l2_request.h
+index 8bc48ab..1d228a9 100644
+--- a/src/v4l2_request.h
++++ b/src/v4l2_request.h
+@@ -325,12 +325,20 @@ VAStatus v4l2r_surface_view(struct v4l2r_driver *drv,
+ 			    struct v4l2r_surface *surface, bool need_maps,
+ 			    struct v4l2r_frame_view *view);
+ void v4l2r_surface_free_backing(struct v4l2r_surface *surface);
++void v4l2r_backing_free(struct v4l2r_surface_backing *backing);
++/* Allocate standalone backing matching a context's negotiated CAPTURE
++ * format, for ownership by a CAPTURE pool slot rather than a surface. */
++VAStatus v4l2r_context_alloc_backing(struct v4l2r_context *ctx,
++				     struct v4l2r_surface_backing **out);
+ 
+ /* Per CAPTURE buffer state, lives in the context that allocated it. The
+  * buffer holds the current decoded content of ->surface, or is free when
+- * ->surface is NULL (its index then sits in the context free list). */
++ * ->surface is NULL (its index then sits in the context free list).
++ * pool_backing is owned by the slot itself (DMABUF mode only), cached across
++ * surface occupancies and released on context destroy. */
+ struct v4l2r_capture_buffer {
+ 	struct v4l2r_surface *surface;
++	struct v4l2r_surface_backing *pool_backing;
+ 	unsigned int nb_planes;
+ 	uint32_t plane_mem_offset[VIDEO_MAX_PLANES];
+ 	uint32_t plane_size[VIDEO_MAX_PLANES];

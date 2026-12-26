@@ -1,0 +1,1324 @@
+diff --git a/src/buffer.c b/src/buffer.c
+index a1b7674b51378e18f56eb3530210375efb4ab57d..7c1d090726aaf905996b6ddb36acfdba9209f07c 100644
+--- a/src/buffer.c
++++ b/src/buffer.c
+@@ -37,6 +37,11 @@ VAStatus v4l2r_CreateBuffer(VADriverContextP va_ctx, VAContextID context_id,
+ 	case VAProbabilityBufferType:
+ 	case VAImageBufferType:
+ 	case VAProcPipelineParameterBufferType:
++	case VAEncSequenceParameterBufferType:
++	case VAEncPictureParameterBufferType:
++	case VAEncSliceParameterBufferType:
++	case VAEncCodedBufferType:
++	case VAEncMiscParameterBufferType:
+ 		break;
+ 	default:
+ 		return VA_STATUS_ERROR_UNSUPPORTED_BUFFERTYPE;
+@@ -60,7 +65,17 @@ VAStatus v4l2r_CreateBuffer(VADriverContextP va_ctx, VAContextID context_id,
+ 	buffer->element_size = size;
+ 	buffer->nb_elements = num_elements;
+ 
+-	buffer->data = malloc((size_t)size * num_elements);
++	size_t payload_size = (size_t)size * num_elements;
++	size_t alloc_size = type == VAEncCodedBufferType ?
++		payload_size + sizeof(VACodedBufferSegment) : payload_size;
++	if (alloc_size < payload_size) {
++		pthread_mutex_lock(&drv->mutex);
++		v4l2r_handles_free(&drv->buffers, id);
++		pthread_mutex_unlock(&drv->mutex);
++		return VA_STATUS_ERROR_ALLOCATION_FAILED;
++	}
++
++	buffer->data = malloc(alloc_size);
+ 	if (!buffer->data) {
+ 		pthread_mutex_lock(&drv->mutex);
+ 		v4l2r_handles_free(&drv->buffers, id);
+@@ -68,8 +83,16 @@ VAStatus v4l2r_CreateBuffer(VADriverContextP va_ctx, VAContextID context_id,
+ 		return VA_STATUS_ERROR_ALLOCATION_FAILED;
+ 	}
+ 
+-	if (data)
+-		memcpy(buffer->data, data, (size_t)size * num_elements);
++	if (type == VAEncCodedBufferType) {
++		VACodedBufferSegment *seg = buffer->data;
++
++		memset(seg, 0, sizeof(*seg));
++		seg->buf = v4l2r_coded_payload(buffer);
++		if (data)
++			memcpy(seg->buf, data, payload_size);
++	} else if (data) {
++		memcpy(buffer->data, data, payload_size);
++	}
+ 
+ 	*buf_id = id;
+ 	return VA_STATUS_SUCCESS;
+@@ -93,12 +116,23 @@ VAStatus v4l2r_BufferSetNumElements(VADriverContextP va_ctx, VABufferID buf_id,
+ 		return VA_STATUS_ERROR_INVALID_PARAMETER;
+ 
+ 	if (num_elements != buffer->nb_elements) {
+-		void *data = realloc(buffer->data,
+-				     (size_t)buffer->element_size * num_elements);
++		size_t payload_size = (size_t)buffer->element_size * num_elements;
++		size_t alloc_size = buffer->type == VAEncCodedBufferType ?
++			payload_size + sizeof(VACodedBufferSegment) : payload_size;
++		if (alloc_size < payload_size)
++			return VA_STATUS_ERROR_INVALID_PARAMETER;
++		void *data = realloc(buffer->data, alloc_size);
+ 		if (!data)
+ 			return VA_STATUS_ERROR_ALLOCATION_FAILED;
+ 		buffer->data = data;
+ 		buffer->nb_elements = num_elements;
++		if (buffer->type == VAEncCodedBufferType) {
++			VACodedBufferSegment *seg = data;
++
++			seg->size = 0;
++			seg->next = NULL;
++			seg->buf = v4l2r_coded_payload(buffer);
++		}
+ 	}
+ 
+ 	return VA_STATUS_SUCCESS;
+diff --git a/src/codec_hevc.c b/src/codec_hevc.c
+index dd9b15ab4cd069ae6629d198e05574fc4b4fedcf..036168760175ac5e59ef1ccb6940cc3857ebdad4 100644
+--- a/src/codec_hevc.c
++++ b/src/codec_hevc.c
+@@ -830,7 +830,7 @@ static void hevc_fill_slice_params(struct v4l2r_context *ctx,
+ 
+ 	*params = (struct v4l2_ctrl_hevc_slice_params) {
+ 		.bit_size = (slice->slice_data_size + start_code_offset) * 8,
+-		.data_byte_offset = slice->slice_data_byte_offset,
++		.data_byte_offset = slice->slice_data_byte_offset + start_code_offset,
+ 		.num_entry_point_offsets = info->num_entry_point_offsets,
+ 
+ 		.nal_unit_type = info->nal_unit_type,
+diff --git a/src/context.c b/src/context.c
+index 8ecec98f212211a0e0cf13f715cc40941e7be71b..ad31ed2bad3e45a15e8451228ce48712e3ea0726 100644
+--- a/src/context.c
++++ b/src/context.c
+@@ -185,6 +185,8 @@ VAStatus v4l2r_config_dimensions(struct v4l2r_driver *drv,
+ 				struct v4l2r_dimensions *bounds)
+ {
+ 	*bounds = (struct v4l2r_dimensions){1, 1, 65536, 65536};
++	if (config->entrypoint == VAEntrypointEncSlice)
++		return v4l2r_encode_config_dimensions(drv, bounds);
+ 	if (!config->codec) /* Video processing has no coded-format contract. */
+ 		return VA_STATUS_SUCCESS;
+ 	*bounds = (struct v4l2r_dimensions){0};
+@@ -1071,7 +1073,8 @@ VAStatus v4l2r_CreateContext(VADriverContextP va_ctx, VAConfigID config_id,
+ 	}
+ 	if (!context_id || num_render_targets < 0 ||
+ 	    (num_render_targets && !render_targets) ||
+-	    (config->codec && (picture_width <= 0 || picture_height <= 0))) {
++	    ((config->codec || config->entrypoint == VAEntrypointEncSlice) &&
++	     (picture_width <= 0 || picture_height <= 0))) {
+ 		v4l2r_diag(NULL, V4L2R_DIAG_LEVEL_DEBUG, V4L2R_DIAG_CLIENT,
+ 			   "create-context", 0,
+ 			   "invalid context parameters (%dx%d, %d render targets)",
+@@ -1122,6 +1125,16 @@ VAStatus v4l2r_CreateContext(VADriverContextP va_ctx, VAConfigID config_id,
+ 		for (unsigned int p = 0; p < VIDEO_MAX_PLANES; p++)
+ 			ctx->captures[i].dmabuf_fd[p] = -1;
+ 
++	/* H.264 hardware encode contexts own a stateful V4L2 M2M encoder node
++	 * rather than a Request API decoder or the VPP converter. */
++	if (config->entrypoint == VAEntrypointEncSlice) {
++		status = v4l2r_encode_create(ctx);
++		if (status != VA_STATUS_SUCCESS)
++			goto fail;
++		*context_id = id;
++		return VA_STATUS_SUCCESS;
++	}
++
+ 	/* Video processing contexts drive the format converter instead of a
+ 	 * decoder: no codec, no decoder device, no queues. */
+ 	if (!ctx->codec) {
+@@ -1385,6 +1398,7 @@ VAStatus v4l2r_DestroyContext(VADriverContextP va_ctx, VAContextID context_id)
+ 
+ 	v4l2r_convert_destroy(ctx);
+ 	v4l2r_vpp_destroy(ctx);
++	v4l2r_encode_destroy(ctx);
+ 
+ 	for (unsigned int i = 0; i < V4L2R_OUTPUT_BUFFERS; i++)
+ 		output_buffer_cleanup(ctx, &ctx->output[i]);
+@@ -1462,7 +1476,7 @@ VAStatus v4l2r_BeginPicture(VADriverContextP va_ctx, VAContextID context_id,
+ 			   render_target);
+ 		return VA_STATUS_ERROR_INVALID_SURFACE;
+ 	}
+-	if (surface->ctx && surface->ctx != ctx) {
++	if (!ctx->encode && surface->ctx && surface->ctx != ctx) {
+ 		v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_DEBUG, V4L2R_DIAG_CLIENT,
+ 			   "begin-picture", 0,
+ 			   "render target 0x%08x belongs to another context",
+@@ -1471,6 +1485,14 @@ VAStatus v4l2r_BeginPicture(VADriverContextP va_ctx, VAContextID context_id,
+ 	}
+ 
+ 	ctx->picture_status = VA_STATUS_SUCCESS;
++	if (ctx->encode) {
++		status = v4l2r_encode_begin_picture(ctx, surface);
++		if (status != VA_STATUS_SUCCESS) {
++			ctx->in_picture = false;
++			ctx->pic = (struct v4l2r_picture){0};
++		}
++		return status;
++	}
+ 	if (ctx->vpp) {
+ 		status = v4l2r_vpp_begin_picture(ctx, surface);
+ 	} else {
+@@ -1525,7 +1547,8 @@ VAStatus v4l2r_RenderPicture(VADriverContextP va_ctx, VAContextID context_id,
+ 			return ctx->picture_status;
+ 		}
+ 
+-		status = ctx->vpp ? v4l2r_vpp_render_buffer(ctx, buffer) :
++		status = ctx->encode ? v4l2r_encode_render_buffer(ctx, buffer) :
++			 ctx->vpp ? v4l2r_vpp_render_buffer(ctx, buffer) :
+ 			 ctx->codec->render_buffer(ctx, buffer);
+ 		if (status != VA_STATUS_SUCCESS) {
+ 			ctx->picture_status = status;
+@@ -1551,6 +1574,19 @@ VAStatus v4l2r_EndPicture(VADriverContextP va_ctx, VAContextID context_id)
+ 		return VA_STATUS_ERROR_OPERATION_FAILED;
+ 	}
+ 
++	if (ctx->encode) {
++		status = ctx->picture_status;
++		if (status == VA_STATUS_SUCCESS)
++			status = v4l2r_encode_end_picture(ctx);
++		if (ctx->pic.target) {
++			ctx->pic.target->decode_status = status;
++			ctx->pic.target->status = VASurfaceReady;
++		}
++		ctx->in_picture = false;
++		ctx->pic = (struct v4l2r_picture){0};
++		return status;
++	}
++
+ 	status = ctx->picture_status;
+ 	if (status == VA_STATUS_SUCCESS)
+ 		status = ctx->vpp ? v4l2r_vpp_end_picture(ctx) :
+diff --git a/src/driver.c b/src/driver.c
+index 71d39240885c61f71fb0d9b8140b69086a2e86a6..0092c7eef6e32c53e4ebde5080ae5350705f9508 100644
+--- a/src/driver.c
++++ b/src/driver.c
+@@ -726,6 +726,9 @@ VAStatus v4l2r_QueryConfigProfiles(VADriverContextP va_ctx, VAProfile *profiles,
+ 	if (!profiles || !num_profiles)
+ 		return VA_STATUS_ERROR_INVALID_PARAMETER;
+ 
++	/* Probe outside drv->mutex: v4l2r_encoder_available() takes that lock. */
++	bool has_encoder = v4l2r_encoder_available(drv);
++
+ 	pthread_mutex_lock(&drv->mutex);
+ 
+ 	/* Guarded like v4l2r_codec_for_profile: the table is empty without
+@@ -748,6 +751,21 @@ VAStatus v4l2r_QueryConfigProfiles(VADriverContextP va_ctx, VAProfile *profiles,
+ 	}
+ #endif
+ 
++	if (has_encoder) {
++		const VAProfile enc_profiles[] = {
++			VAProfileH264ConstrainedBaseline,
++			VAProfileH264Main,
++		};
++		for (unsigned int e = 0; e < sizeof(enc_profiles) / sizeof(enc_profiles[0]); e++) {
++			bool present = false;
++			for (int i = 0; i < count; i++)
++				if (profiles[i] == enc_profiles[e])
++					present = true;
++			if (!present && count < V4L2R_MAX_PROFILES)
++				profiles[count++] = enc_profiles[e];
++		}
++	}
++
+ 	/* Video processing. Listed unconditionally so plain decode clients
+ 	 * enumerating profiles never trigger the converter device scan; the
+ 	 * entrypoint query performs the actual probe. */
+@@ -770,16 +788,19 @@ VAStatus v4l2r_QueryConfigEntrypoints(VADriverContextP va_ctx, VAProfile profile
+ 	if (!entrypoints || !num_entrypoints)
+ 		return VA_STATUS_ERROR_INVALID_PARAMETER;
+ 
++	*num_entrypoints = 0;
+ 	if (profile == VAProfileNone) {
+-		*num_entrypoints = 0;
+ 		if (v4l2r_converter_available(drv))
+ 			entrypoints[(*num_entrypoints)++] =
+ 				VAEntrypointVideoProc;
+-	} else if (codec && driver_supports_profile(drv, profile)) {
+-		entrypoints[0] = VAEntrypointVLD;
+-		*num_entrypoints = 1;
+ 	} else {
+-		*num_entrypoints = 0;
++		if (codec && driver_supports_profile(drv, profile))
++			entrypoints[(*num_entrypoints)++] = VAEntrypointVLD;
++		if ((profile == VAProfileH264ConstrainedBaseline ||
++		     profile == VAProfileH264Main) &&
++		    v4l2r_encoder_available(drv) &&
++		    *num_entrypoints < V4L2R_MAX_ENTRYPOINTS)
++			entrypoints[(*num_entrypoints)++] = VAEntrypointEncSlice;
+ 	}
+ 
+ 	return VA_STATUS_SUCCESS;
+@@ -797,7 +818,17 @@ VAStatus v4l2r_CreateConfig(VADriverContextP va_ctx, VAProfile profile,
+ 	if (!config_id || num_attribs < 0 || (num_attribs && !attrib_list))
+ 		return VA_STATUS_ERROR_INVALID_PARAMETER;
+ 
+-	if (profile == VAProfileNone) {
++	bool is_enc = entrypoint == VAEntrypointEncSlice;
++
++	if (is_enc) {
++		if (profile != VAProfileH264ConstrainedBaseline &&
++		    profile != VAProfileH264Main)
++			return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
++		if (!v4l2r_encoder_available(drv))
++			return VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT;
++		/* config->codec stays NULL; encode contexts are keyed off
++		 * entrypoint and own their private V4L2 encoder state. */
++	} else if (profile == VAProfileNone) {
+ 		/* Video processing (rotation/mirroring/scaling blits) runs
+ 		 * on the format converter. */
+ 		if (entrypoint != VAEntrypointVideoProc ||
+@@ -846,6 +877,14 @@ VAStatus v4l2r_CreateConfig(VADriverContextP va_ctx, VAProfile profile,
+ 	config->nb_attributes = 1;
+ 
+ 	for (int i = 0; i < num_attribs; i++) {
++		if (is_enc && attrib_list[i].type == VAConfigAttribRateControl &&
++		    !(attrib_list[i].value & (VA_RC_CQP | VA_RC_CBR | VA_RC_VBR))) {
++			pthread_mutex_lock(&drv->mutex);
++			v4l2r_handles_free(&drv->configs, id);
++			pthread_mutex_unlock(&drv->mutex);
++			return VA_STATUS_ERROR_ATTR_NOT_SUPPORTED;
++		}
++
+ 		if (attrib_list[i].type == VAConfigAttribRTFormat) {
+ 			if (!(attrib_list[i].value & config->rt_format)) {
+ 				pthread_mutex_lock(&drv->mutex);
+@@ -920,12 +959,42 @@ VAStatus v4l2r_GetConfigAttributes(VADriverContextP va_ctx, VAProfile profile,
+ 				   VAEntrypoint entrypoint,
+ 				   VAConfigAttrib *attrib_list, int num_attribs)
+ {
+-	(void)va_ctx;
+-	(void)entrypoint;
+-
+ 	if (num_attribs < 0 || (num_attribs && !attrib_list))
+ 		return VA_STATUS_ERROR_INVALID_PARAMETER;
+ 
++	if (entrypoint == VAEntrypointEncSlice) {
++		bool supported =
++			(profile == VAProfileH264ConstrainedBaseline ||
++			 profile == VAProfileH264Main) && va_ctx &&
++			v4l2r_encoder_available(v4l2r_driver(va_ctx));
++
++		for (int i = 0; i < num_attribs; i++) {
++			attrib_list[i].value = VA_ATTRIB_NOT_SUPPORTED;
++			if (!supported)
++				continue;
++			switch (attrib_list[i].type) {
++			case VAConfigAttribRTFormat:
++				attrib_list[i].value = VA_RT_FORMAT_YUV420;
++				break;
++			case VAConfigAttribRateControl:
++				attrib_list[i].value = VA_RC_CQP | VA_RC_CBR | VA_RC_VBR;
++				break;
++			case VAConfigAttribEncPackedHeaders:
++				attrib_list[i].value = VA_ENC_PACKED_HEADER_NONE;
++				break;
++			case VAConfigAttribEncMaxRefFrames:
++				attrib_list[i].value = 1;
++				break;
++			case VAConfigAttribEncInterlaced:
++				attrib_list[i].value = VA_ENC_INTERLACED_NONE;
++				break;
++			default:
++				break;
++			}
++		}
++		return VA_STATUS_SUCCESS;
++	}
++
+ 	for (int i = 0; i < num_attribs; i++) {
+ 		switch (attrib_list[i].type) {
+ 		case VAConfigAttribRTFormat:
+diff --git a/src/encode_v4l2m2m.c b/src/encode_v4l2m2m.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..d8355d1aef61d6e6af2fb71b711885f175b4a7f9
+--- /dev/null
++++ b/src/encode_v4l2m2m.c
+@@ -0,0 +1,847 @@
++/*
++ * V4L2 stateful mem2mem H.264 encoder bridge (VAEntrypointEncSlice).
++ *
++ * Unlike the V4L2 Request API decoders, a stateful encoder owns its own
++ * reference state and is driven purely by standard QBUF/DQBUF on single-planar
++ * VIDEO_OUTPUT (raw NV12) and VIDEO_CAPTURE (Annex-B H.264) queues. Each
++ * vaEndPicture() synchronously encodes one surface into its VAEncCodedBufferType
++ * VACodedBufferSegment, so vaSyncSurface()/vaMapBuffer() need no extra queue
++ * machinery and clients without vaSyncBuffer() (which is left unimplemented so
++ * libva returns VA_STATUS_ERROR_UNIMPLEMENTED) fall back to vaSyncSurface().
++ *
++ * Copyright (C) 2026 Orange Pi AI Pro contributors
++ *
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++#include <errno.h>
++#include <fcntl.h>
++#include <limits.h>
++#include <poll.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <unistd.h>
++
++#include <linux/v4l2-controls.h>
++#include <linux/videodev2.h>
++
++#include "v4l2_request.h"
++
++#define V4L2R_ENC_BUFFER_COUNT		2
++#define V4L2R_ENCODE_TIMEOUT_MS		5000
++#define V4L2R_ENC_SCAN_NODES		64
++
++#define V4L2R_ENC_MIN_BITRATE		64000u
++#define V4L2R_ENC_MAX_BITRATE		100000000u
++#define V4L2R_ENC_MAX_GOP		1000u
++
++struct v4l2r_enc_mmap {
++	void *map;
++	uint32_t length;
++};
++
++struct v4l2r_encode {
++	int fd;
++	struct v4l2_format output_format;	/* NV12, single-planar */
++	struct v4l2_format capture_format;	/* H.264, single-planar */
++	struct v4l2r_enc_mmap out[V4L2R_ENC_BUFFER_COUNT];
++	struct v4l2r_enc_mmap cap[V4L2R_ENC_BUFFER_COUNT];
++	uint32_t next_buf;
++
++	VABufferID coded_buf_id;
++	bool have_picture;
++	uint8_t pic_init_qp;
++	uint32_t intra_period;
++};
++
++/* Same order as hi1910b_venc's H.264 LEVEL menu indices 0..15. */
++static const uint8_t h264_level_idc_menu[] = {
++	10, 9, 11, 12, 13, 20, 21, 22, 30, 31, 32, 40, 41, 42, 50, 51,
++};
++
++static uint32_t clamp_u32(uint32_t value, uint32_t min, uint32_t max)
++{
++	if (value < min)
++		return min;
++	if (value > max)
++		return max;
++	return value;
++}
++
++static bool has_fmt(int fd, enum v4l2_buf_type type, uint32_t pixelformat)
++{
++	struct v4l2_fmtdesc desc = { .type = type };
++
++	while (ioctl(fd, VIDIOC_ENUM_FMT, &desc) == 0) {
++		if (desc.pixelformat == pixelformat)
++			return true;
++		desc.index++;
++	}
++	return false;
++}
++
++static void probe_framesizes(int fd, struct v4l2r_dimensions *dims)
++{
++	struct v4l2_frmsizeenum size = { .pixel_format = V4L2_PIX_FMT_NV12 };
++
++	*dims = (struct v4l2r_dimensions){0};
++	while (ioctl(fd, VIDIOC_ENUM_FRAMESIZES, &size) == 0) {
++		uint32_t min_w, max_w, min_h, max_h;
++
++		if (size.type == V4L2_FRMSIZE_TYPE_DISCRETE) {
++			min_w = max_w = size.discrete.width;
++			min_h = max_h = size.discrete.height;
++		} else if (size.type == V4L2_FRMSIZE_TYPE_STEPWISE ||
++			   size.type == V4L2_FRMSIZE_TYPE_CONTINUOUS) {
++			min_w = size.stepwise.min_width;
++			max_w = size.stepwise.max_width;
++			min_h = size.stepwise.min_height;
++			max_h = size.stepwise.max_height;
++		} else {
++			return;
++		}
++		if (min_w && min_h) {
++			if (!dims->min_width || min_w < dims->min_width)
++				dims->min_width = min_w;
++			if (!dims->min_height || min_h < dims->min_height)
++				dims->min_height = min_h;
++			if (max_w > dims->max_width)
++				dims->max_width = max_w;
++			if (max_h > dims->max_height)
++				dims->max_height = max_h;
++		}
++		if (size.type != V4L2_FRMSIZE_TYPE_DISCRETE)
++			break;
++		size.index++;
++	}
++}
++
++static bool probe_encoder_node(const char *path, struct v4l2r_encoder *encoder)
++{
++	struct v4l2_capability cap;
++	unsigned int caps;
++	int fd;
++
++	fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
++	if (fd < 0)
++		return false;
++
++	memset(&cap, 0, sizeof(cap));
++	if (ioctl(fd, VIDIOC_QUERYCAP, &cap) < 0)
++		goto fail;
++	caps = (cap.capabilities & V4L2_CAP_DEVICE_CAPS) ?
++		cap.device_caps : cap.capabilities;
++	if ((caps & (V4L2_CAP_VIDEO_M2M | V4L2_CAP_STREAMING)) !=
++	    (V4L2_CAP_VIDEO_M2M | V4L2_CAP_STREAMING))
++		goto fail;
++
++	if (!has_fmt(fd, V4L2_BUF_TYPE_VIDEO_OUTPUT, V4L2_PIX_FMT_NV12) ||
++	    !has_fmt(fd, V4L2_BUF_TYPE_VIDEO_CAPTURE, V4L2_PIX_FMT_H264))
++		goto fail;
++
++	snprintf(encoder->video_path, sizeof(encoder->video_path), "%s", path);
++	memcpy(encoder->card, cap.card, sizeof(encoder->card) - 1);
++	encoder->card[sizeof(encoder->card) - 1] = '\0';
++	probe_framesizes(fd, &encoder->dimensions);
++	if (!encoder->dimensions.min_width)
++		encoder->dimensions = (struct v4l2r_dimensions){128, 128, 1920, 1088};
++
++	close(fd);
++	return true;
++
++fail:
++	close(fd);
++	return false;
++}
++
++/* Called with drv->mutex held, once per process driver instance. */
++static void enumerate_encoders(struct v4l2r_driver *drv)
++{
++	for (int i = 0; i < V4L2R_ENC_SCAN_NODES &&
++	     drv->nb_encoders < V4L2R_MAX_ENCODERS; i++) {
++		char path[32];
++		struct v4l2r_encoder encoder;
++		bool duplicate = false;
++
++		snprintf(path, sizeof(path), "/dev/video%d", i);
++		if (access(path, F_OK) != 0)
++			continue;
++
++		for (unsigned int j = 0; j < drv->nb_encoders; j++) {
++			if (!strcmp(drv->encoders[j].video_path, path)) {
++				duplicate = true;
++				break;
++			}
++		}
++		if (duplicate)
++			continue;
++
++		memset(&encoder, 0, sizeof(encoder));
++		if (!probe_encoder_node(path, &encoder))
++			continue;
++
++		drv->encoders[drv->nb_encoders++] = encoder;
++		v4l2r_diag(NULL, V4L2R_DIAG_LEVEL_INFO, V4L2R_DIAG_INFO,
++			   "encoder-detect", 0, "detected V4L2 H.264 encoder %s [%s]",
++			   path, encoder.card);
++	}
++}
++
++bool v4l2r_encoder_available(struct v4l2r_driver *drv)
++{
++	bool available;
++
++	pthread_mutex_lock(&drv->mutex);
++	if (!drv->encoder_probed) {
++		enumerate_encoders(drv);
++		drv->encoder_probed = true;
++	}
++	available = drv->nb_encoders > 0;
++	pthread_mutex_unlock(&drv->mutex);
++
++	return available;
++}
++
++VAStatus v4l2r_encode_config_dimensions(struct v4l2r_driver *drv,
++					struct v4l2r_dimensions *bounds)
++{
++	if (!v4l2r_encoder_available(drv))
++		return VA_STATUS_ERROR_OPERATION_FAILED;
++
++	*bounds = (struct v4l2r_dimensions){0};
++	pthread_mutex_lock(&drv->mutex);
++	for (unsigned int i = 0; i < drv->nb_encoders; i++) {
++		const struct v4l2r_dimensions *d = &drv->encoders[i].dimensions;
++
++		if (!bounds->min_width || d->min_width < bounds->min_width)
++			bounds->min_width = d->min_width;
++		if (!bounds->min_height || d->min_height < bounds->min_height)
++			bounds->min_height = d->min_height;
++		if (d->max_width > bounds->max_width)
++			bounds->max_width = d->max_width;
++		if (d->max_height > bounds->max_height)
++			bounds->max_height = d->max_height;
++	}
++	pthread_mutex_unlock(&drv->mutex);
++
++	return bounds->min_width ? VA_STATUS_SUCCESS :
++				   VA_STATUS_ERROR_OPERATION_FAILED;
++}
++
++static void encode_set_ctrl(int fd, uint32_t id, int32_t value)
++{
++	struct v4l2_control ctrl = {
++		.id = id,
++		.value = value,
++	};
++
++	/* All hi1910b_venc controls below are present and V4L2 clamps values into
++	 * their declared ranges. Keep optional controls best-effort so generic
++	 * NV12->H.264 M2M encoders missing one knob can still run. */
++	if (ioctl(fd, VIDIOC_S_CTRL, &ctrl) < 0)
++		v4l2r_trace("encoder S_CTRL id=0x%x value=%d failed: %s\n",
++			    id, value, strerror(errno));
++}
++
++static int encode_stream_on(int fd, enum v4l2_buf_type type)
++{
++	return ioctl(fd, VIDIOC_STREAMON, &type) < 0 ? -errno : 0;
++}
++
++static void encode_close_queues(struct v4l2r_encode *enc)
++{
++	enum v4l2_buf_type out_type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
++	enum v4l2_buf_type cap_type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
++
++	if (enc->fd < 0)
++		return;
++
++	ioctl(enc->fd, VIDIOC_STREAMOFF, &cap_type);
++	ioctl(enc->fd, VIDIOC_STREAMOFF, &out_type);
++
++	for (unsigned int i = 0; i < V4L2R_ENC_BUFFER_COUNT; i++) {
++		if (enc->out[i].map && enc->out[i].map != MAP_FAILED)
++			munmap(enc->out[i].map, enc->out[i].length);
++		enc->out[i].map = NULL;
++		if (enc->cap[i].map && enc->cap[i].map != MAP_FAILED)
++			munmap(enc->cap[i].map, enc->cap[i].length);
++		enc->cap[i].map = NULL;
++	}
++
++	close(enc->fd);
++	enc->fd = -1;
++}
++
++/* STREAMOFF returns every queued vb2 buffer to userspace while keeping MMAP
++ * mappings valid; restarting both queues leaves a clean empty state. */
++static bool encode_restart_queues(struct v4l2r_encode *enc)
++{
++	enum v4l2_buf_type out_type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
++	enum v4l2_buf_type cap_type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
++
++	ioctl(enc->fd, VIDIOC_STREAMOFF, &out_type);
++	ioctl(enc->fd, VIDIOC_STREAMOFF, &cap_type);
++
++	if (encode_stream_on(enc->fd, out_type) < 0)
++		return false;
++	if (encode_stream_on(enc->fd, cap_type) < 0) {
++		ioctl(enc->fd, VIDIOC_STREAMOFF, &out_type);
++		return false;
++	}
++	return true;
++}
++
++static int encode_setup_node(struct v4l2r_context *ctx,
++			     struct v4l2r_encode *enc, const char *path)
++{
++	struct v4l2_format *out_fmt = &enc->output_format;
++	struct v4l2_format *cap_fmt = &enc->capture_format;
++
++	enc->fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
++	if (enc->fd < 0)
++		return -errno;
++
++	*out_fmt = (struct v4l2_format){ .type = V4L2_BUF_TYPE_VIDEO_OUTPUT };
++	out_fmt->fmt.pix.width = ctx->picture_width;
++	out_fmt->fmt.pix.height = ctx->picture_height;
++	out_fmt->fmt.pix.pixelformat = V4L2_PIX_FMT_NV12;
++	if (ioctl(enc->fd, VIDIOC_S_FMT, out_fmt) < 0 ||
++	    out_fmt->fmt.pix.pixelformat != V4L2_PIX_FMT_NV12 ||
++	    !out_fmt->fmt.pix.bytesperline || !out_fmt->fmt.pix.sizeimage)
++		return -EINVAL;
++
++	*cap_fmt = (struct v4l2_format){ .type = V4L2_BUF_TYPE_VIDEO_CAPTURE };
++	cap_fmt->fmt.pix.width = out_fmt->fmt.pix.width;
++	cap_fmt->fmt.pix.height = out_fmt->fmt.pix.height;
++	cap_fmt->fmt.pix.pixelformat = V4L2_PIX_FMT_H264;
++	if (ioctl(enc->fd, VIDIOC_S_FMT, cap_fmt) < 0 ||
++	    cap_fmt->fmt.pix.pixelformat != V4L2_PIX_FMT_H264 ||
++	    !cap_fmt->fmt.pix.sizeimage)
++		return -EINVAL;
++
++	const struct v4l2_format *fmts[2] = { out_fmt, cap_fmt };
++	struct v4l2r_enc_mmap *slots[2] = { enc->out, enc->cap };
++	for (unsigned int q = 0; q < 2; q++) {
++		enum v4l2_buf_type type = fmts[q]->type;
++		struct v4l2_requestbuffers req = {
++			.count = V4L2R_ENC_BUFFER_COUNT,
++			.type = type,
++			.memory = V4L2_MEMORY_MMAP,
++		};
++		if (ioctl(enc->fd, VIDIOC_REQBUFS, &req) < 0 ||
++		    req.count < V4L2R_ENC_BUFFER_COUNT)
++			return -EINVAL;
++
++		for (unsigned int i = 0; i < V4L2R_ENC_BUFFER_COUNT; i++) {
++			struct v4l2_buffer buf = {
++				.type = type,
++				.memory = V4L2_MEMORY_MMAP,
++				.index = i,
++			};
++			if (ioctl(enc->fd, VIDIOC_QUERYBUF, &buf) < 0 ||
++			    buf.length < fmts[q]->fmt.pix.sizeimage || !buf.length)
++				return -EINVAL;
++			void *map = mmap(NULL, buf.length, PROT_READ | PROT_WRITE,
++					 MAP_SHARED, enc->fd, buf.m.offset);
++			if (map == MAP_FAILED)
++				return -errno;
++			slots[q][i].map = map;
++			slots[q][i].length = buf.length;
++		}
++	}
++
++	/* The V4L2 encoder emits complete Annex-B SPS+PPS+slice units in-band. */
++	encode_set_ctrl(enc->fd, V4L2_CID_MPEG_VIDEO_HEADER_MODE,
++			V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME);
++	encode_set_ctrl(enc->fd, V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR, 1);
++
++	if (encode_stream_on(enc->fd, V4L2_BUF_TYPE_VIDEO_OUTPUT) < 0 ||
++	    encode_stream_on(enc->fd, V4L2_BUF_TYPE_VIDEO_CAPTURE) < 0)
++		return -errno;
++
++	v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_INFO, V4L2R_DIAG_INFO,
++		   "encode-context", 0, "encoding H.264 via %s (%ux%u NV12)",
++		   path, out_fmt->fmt.pix.width, out_fmt->fmt.pix.height);
++	return 0;
++}
++
++VAStatus v4l2r_encode_create(struct v4l2r_context *ctx)
++{
++	struct v4l2r_encode *enc;
++
++	if (!v4l2r_encoder_available(ctx->drv))
++		return VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT;
++
++	enc = calloc(1, sizeof(*enc));
++	if (!enc)
++		return VA_STATUS_ERROR_ALLOCATION_FAILED;
++	enc->fd = -1;
++	enc->coded_buf_id = VA_INVALID_ID;
++	enc->intra_period = 1;
++	ctx->encode = enc;
++
++	for (unsigned int i = 0; i < ctx->drv->nb_encoders; i++) {
++		const struct v4l2r_dimensions *dims =
++			&ctx->drv->encoders[i].dimensions;
++
++		if (ctx->picture_width < dims->min_width ||
++		    ctx->picture_width > dims->max_width ||
++		    ctx->picture_height < dims->min_height ||
++		    ctx->picture_height > dims->max_height)
++			continue;
++
++		if (encode_setup_node(ctx, enc, ctx->drv->encoders[i].video_path) == 0)
++			return VA_STATUS_SUCCESS;
++
++		encode_close_queues(enc);
++	}
++
++	v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_ERROR, V4L2R_DIAG_UNSUPPORTED,
++		   "encode-context", 0, "no drivable H.264 encoder for %ux%u",
++		   ctx->picture_width, ctx->picture_height);
++	return VA_STATUS_ERROR_OPERATION_FAILED;
++}
++
++void v4l2r_encode_destroy(struct v4l2r_context *ctx)
++{
++	if (!ctx->encode)
++		return;
++
++	encode_close_queues(ctx->encode);
++	free(ctx->encode);
++	ctx->encode = NULL;
++}
++
++VAStatus v4l2r_encode_begin_picture(struct v4l2r_context *ctx,
++				    struct v4l2r_surface *target)
++{
++	struct v4l2r_encode *enc = ctx->encode;
++
++	if (target->fourcc && target->fourcc != VA_FOURCC_NV12)
++		return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
++
++	ctx->pic.target = target;
++	ctx->in_picture = true;
++	enc->coded_buf_id = VA_INVALID_ID;
++	enc->have_picture = false;
++	enc->pic_init_qp = 26;
++	target->status = VASurfaceRendering;
++
++	return VA_STATUS_SUCCESS;
++}
++
++static VAStatus encode_apply_sequence(struct v4l2r_context *ctx,
++				      struct v4l2r_buffer *buf)
++{
++	struct v4l2r_encode *enc = ctx->encode;
++	const VAEncSequenceParameterBufferH264 *seq;
++
++	if (v4l2r_buffer_bytes(buf) < sizeof(*seq))
++		return VA_STATUS_ERROR_INVALID_BUFFER;
++	seq = buf->data;
++
++	enc->intra_period = clamp_u32(seq->intra_period ? seq->intra_period : 1,
++				     1, V4L2R_ENC_MAX_GOP);
++	encode_set_ctrl(enc->fd, V4L2_CID_MPEG_VIDEO_GOP_SIZE,
++			(int32_t)enc->intra_period);
++
++	if (seq->bits_per_second)
++		encode_set_ctrl(enc->fd, V4L2_CID_MPEG_VIDEO_BITRATE,
++				(int32_t)clamp_u32(seq->bits_per_second,
++						   V4L2R_ENC_MIN_BITRATE,
++						   V4L2R_ENC_MAX_BITRATE));
++
++	if (seq->level_idc) {
++		for (unsigned int i = 0; i < sizeof(h264_level_idc_menu); i++) {
++			if (h264_level_idc_menu[i] == seq->level_idc) {
++				encode_set_ctrl(enc->fd,
++						V4L2_CID_MPEG_VIDEO_H264_LEVEL,
++						(int32_t)i);
++				break;
++			}
++		}
++	}
++	return VA_STATUS_SUCCESS;
++}
++
++static VAStatus encode_apply_picture(struct v4l2r_context *ctx,
++				     struct v4l2r_buffer *buf)
++{
++	struct v4l2r_encode *enc = ctx->encode;
++	const VAEncPictureParameterBufferH264 *pic;
++
++	if (v4l2r_buffer_bytes(buf) < sizeof(*pic))
++		return VA_STATUS_ERROR_INVALID_BUFFER;
++	pic = buf->data;
++
++	enc->coded_buf_id = pic->coded_buf;
++	enc->have_picture = true;
++	enc->pic_init_qp = pic->pic_init_qp;
++	encode_set_ctrl(enc->fd, V4L2_CID_MPEG_VIDEO_H264_I_FRAME_QP,
++			(int32_t)clamp_u32(pic->pic_init_qp, 0, 51));
++
++	if (pic->pic_fields.bits.idr_pic_flag)
++		encode_set_ctrl(enc->fd, V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME, 0);
++
++	return VA_STATUS_SUCCESS;
++}
++
++static VAStatus encode_apply_misc(struct v4l2r_context *ctx,
++				  struct v4l2r_buffer *buf)
++{
++	struct v4l2r_encode *enc = ctx->encode;
++	const VAEncMiscParameterBuffer *misc;
++
++	if (v4l2r_buffer_bytes(buf) < offsetof(VAEncMiscParameterBuffer, data))
++		return VA_STATUS_ERROR_INVALID_BUFFER;
++	misc = buf->data;
++
++	if (misc->type == VAEncMiscParameterTypeRateControl) {
++		if (v4l2r_buffer_bytes(buf) <
++		    offsetof(VAEncMiscParameterBuffer, data) +
++		    sizeof(VAEncMiscParameterRateControl))
++			return VA_STATUS_ERROR_INVALID_BUFFER;
++		const VAEncMiscParameterRateControl *rc =
++			(const VAEncMiscParameterRateControl *)misc->data;
++		if (rc->bits_per_second)
++			encode_set_ctrl(enc->fd, V4L2_CID_MPEG_VIDEO_BITRATE,
++					(int32_t)clamp_u32(rc->bits_per_second,
++							   V4L2R_ENC_MIN_BITRATE,
++							   V4L2R_ENC_MAX_BITRATE));
++		if (rc->initial_qp)
++			encode_set_ctrl(enc->fd, V4L2_CID_MPEG_VIDEO_H264_I_FRAME_QP,
++					(int32_t)clamp_u32(rc->initial_qp, 0, 51));
++	}
++
++	/* HRD, FrameRate, MaxFrameSize etc. carry no knob this FixQP bridge needs. */
++	return VA_STATUS_SUCCESS;
++}
++
++VAStatus v4l2r_encode_render_buffer(struct v4l2r_context *ctx,
++				    struct v4l2r_buffer *buf)
++{
++	switch (buf->type) {
++	case VAEncSequenceParameterBufferType:
++		return encode_apply_sequence(ctx, buf);
++	case VAEncPictureParameterBufferType:
++		return encode_apply_picture(ctx, buf);
++	case VAEncMiscParameterBufferType:
++		return encode_apply_misc(ctx, buf);
++	case VAEncSliceParameterBufferType: {
++		if (v4l2r_buffer_bytes(buf) < sizeof(VAEncSliceParameterBufferH264))
++			return VA_STATUS_ERROR_INVALID_BUFFER;
++		/* The V4L2 encoder writes its own slice header; fold the slice QP
++		 * delta into the effective QP so CQP -qp takes effect on FixQP. */
++		const VAEncSliceParameterBufferH264 *slice = buf->data;
++		int qp = (int)ctx->encode->pic_init_qp + (int)slice->slice_qp_delta;
++
++		encode_set_ctrl(ctx->encode->fd,
++				V4L2_CID_MPEG_VIDEO_H264_I_FRAME_QP,
++				(int32_t)clamp_u32(qp < 0 ? 0 : (uint32_t)qp, 0, 51));
++		return VA_STATUS_SUCCESS;
++	}
++	case VASliceDataBufferType:
++		/* Client-side slice bytes are unused when packed slice headers
++		 * are not advertised; the hardware emits its own slice NAL. */
++		return VA_STATUS_SUCCESS;
++	default:
++		return VA_STATUS_ERROR_UNSUPPORTED_BUFFERTYPE;
++	}
++}
++
++static int encode_dqbuf(int fd, enum v4l2_buf_type type,
++			struct v4l2_buffer *buf)
++{
++	uint64_t deadline = v4l2r_now_ns() +
++		(uint64_t)V4L2R_ENCODE_TIMEOUT_MS * 1000000ull;
++
++	for (;;) {
++		*buf = (struct v4l2_buffer) {
++			.type = type,
++			.memory = V4L2_MEMORY_MMAP,
++		};
++		if (ioctl(fd, VIDIOC_DQBUF, buf) == 0)
++			return 0;
++		if (errno != EAGAIN && errno != EINTR)
++			return -errno;
++
++		uint64_t now = v4l2r_now_ns();
++		if (now >= deadline)
++			return -ETIMEDOUT;
++		uint64_t remain_ms = (deadline - now + 999999ull) / 1000000ull;
++		if (remain_ms > INT_MAX)
++			remain_ms = INT_MAX;
++
++		struct pollfd pfd = { .fd = fd, .events = POLLIN | POLLPRI };
++		int ret = poll(&pfd, 1, (int)remain_ms);
++		if (ret < 0) {
++			if (errno == EINTR)
++				continue;
++			return -errno;
++		}
++		if (ret == 0)
++			return -ETIMEDOUT;
++		if (pfd.revents & POLLNVAL)
++			return -ENODEV;
++		if ((pfd.revents & (POLLERR | POLLHUP)) &&
++		    !(pfd.revents & (POLLIN | POLLPRI)))
++			return -EPIPE;
++	}
++}
++
++static VAStatus encode_copy_nv12(struct v4l2r_context *ctx, unsigned int idx,
++				 const struct v4l2r_frame_view *view)
++{
++	struct v4l2r_encode *enc = ctx->encode;
++	const struct v4l2_pix_format *fmt = &enc->output_format.fmt.pix;
++	uint32_t dst_pitch = fmt->bytesperline;
++	uint32_t dst_h = fmt->height;
++	size_t dst_y_size = (size_t)dst_pitch * dst_h;
++	size_t dst_bytes = dst_y_size + (size_t)dst_pitch * ((dst_h + 1u) / 2u);
++	uint32_t copy_w, copy_h, uv_rows, y_row_bytes, uv_row_bytes;
++	unsigned int uv_plane;
++	size_t src_uv_offset;
++
++	if (!dst_pitch || !dst_h || dst_bytes > fmt->sizeimage ||
++	    fmt->sizeimage > enc->out[idx].length)
++		return VA_STATUS_ERROR_INVALID_PARAMETER;
++
++	copy_w = ctx->picture_width < view->width ? ctx->picture_width : view->width;
++	copy_h = ctx->picture_height < view->height ? ctx->picture_height : view->height;
++	if (copy_w > dst_pitch)
++		copy_w = dst_pitch;
++	if (copy_h > dst_h)
++		copy_h = dst_h;
++	if (!copy_w || !copy_h)
++		return VA_STATUS_ERROR_INVALID_PARAMETER;
++
++	y_row_bytes = copy_w;
++	uv_row_bytes = ((copy_w + 1u) / 2u) * 2u;
++	uv_rows = (copy_h + 1u) / 2u;
++	uv_plane = view->nb_planes >= 2 ? 1 : 0;
++	src_uv_offset = view->nb_planes >= 2 ? 0 :
++		(size_t)view->pitch * view->height;
++
++	if (view->nb_planes != 1 && view->nb_planes != 2)
++		return VA_STATUS_ERROR_OPERATION_FAILED;
++	if (copy_w > view->pitch || uv_row_bytes > view->pitch ||
++	    uv_row_bytes > dst_pitch ||
++	    (size_t)(copy_h - 1u) * view->pitch + y_row_bytes > view->plane_size[0] ||
++	    src_uv_offset + (size_t)(uv_rows - 1u) * view->pitch + uv_row_bytes >
++	    view->plane_size[uv_plane])
++		return VA_STATUS_ERROR_INVALID_PARAMETER;
++
++	/* The driver packs the full OUTPUT sizeimage (including stride padding),
++	 * so clear the whole active frame before copying visible rows. */
++	uint8_t *dst = enc->out[idx].map;
++	const uint8_t *src_y = view->map[0];
++	const uint8_t *src_uv = (const uint8_t *)view->map[uv_plane] + src_uv_offset;
++
++	memset(dst, 0, fmt->sizeimage);
++	for (uint32_t y = 0; y < copy_h; y++)
++		memcpy(dst + (size_t)y * dst_pitch, src_y + (size_t)y * view->pitch,
++		       y_row_bytes);
++	for (uint32_t y = 0; y < uv_rows; y++)
++		memcpy(dst + dst_y_size + (size_t)y * dst_pitch,
++		       src_uv + (size_t)y * view->pitch, uv_row_bytes);
++
++	return VA_STATUS_SUCCESS;
++}
++
++VAStatus v4l2r_encode_end_picture(struct v4l2r_context *ctx)
++{
++	struct v4l2r_encode *enc = ctx->encode;
++	struct v4l2r_surface *target = ctx->pic.target;
++	struct v4l2r_buffer *coded = NULL;
++	struct v4l2r_frame_view view;
++	VACodedBufferSegment *seg = NULL;
++	VAStatus status = VA_STATUS_SUCCESS;
++	struct v4l2_buffer qbuf, dqcap, dqout;
++	unsigned int idx = enc->next_buf;
++	int ret;
++
++	if (enc->have_picture && enc->coded_buf_id != VA_INVALID_ID)
++		coded = V4L2R_BUFFER_GET(ctx->drv, enc->coded_buf_id);
++	if (target && coded && coded->context_id == ctx->id &&
++	    coded->type == VAEncCodedBufferType &&
++	    coded->data && v4l2r_buffer_bytes(coded))
++		seg = coded->data;
++	if (!seg) {
++		status = VA_STATUS_ERROR_INVALID_BUFFER;
++		goto fail_no_reset;
++	}
++	seg->size = 0;
++	seg->bit_offset = 0;
++	seg->status = VA_CODED_BUF_STATUS_BAD_BITSTREAM;
++	seg->next = NULL;
++
++	/* Bound the OUTPUT index we mapped at CreateContext time. */
++	if (idx >= V4L2R_ENC_BUFFER_COUNT)
++		idx = 0;
++
++	/* Unbound surfaces hold CPU-written pixels (vaPutImage / derived image
++	 * mapping / exported backing) synchronously; a decode-bound surface must
++	 * first finish decoding before its pixels are read. */
++	if (target->ctx) {
++		status = v4l2r_surface_ready(target);
++		if (status != VA_STATUS_SUCCESS)
++			goto fail_reset;
++	}
++
++	status = v4l2r_surface_view(ctx->drv, target, true, &view);
++	if (status != VA_STATUS_SUCCESS)
++		goto fail_reset;
++	if (view.pixelformat != V4L2_PIX_FMT_NV12 || !view.info ||
++	    !view.info->linear || !view.map[0] ||
++	    (view.nb_planes == 2 && !view.map[1])) {
++		status = VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
++		goto fail_reset;
++	}
++
++	status = encode_copy_nv12(ctx, idx, &view);
++	if (status != VA_STATUS_SUCCESS)
++		goto fail_reset;
++
++	qbuf = (struct v4l2_buffer) {
++		.type = V4L2_BUF_TYPE_VIDEO_OUTPUT,
++		.memory = V4L2_MEMORY_MMAP,
++		.index = idx,
++		.bytesused = enc->output_format.fmt.pix.sizeimage,
++		.length = enc->out[idx].length,
++	};
++	if (ioctl(enc->fd, VIDIOC_QBUF, &qbuf) < 0) {
++		status = VA_STATUS_ERROR_OPERATION_FAILED;
++		goto fail_reset;
++	}
++
++	qbuf = (struct v4l2_buffer) {
++		.type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
++		.memory = V4L2_MEMORY_MMAP,
++		.index = idx,
++	};
++	if (ioctl(enc->fd, VIDIOC_QBUF, &qbuf) < 0) {
++		status = VA_STATUS_ERROR_OPERATION_FAILED;
++		goto fail_reset;
++	}
++
++	ret = encode_dqbuf(enc->fd, V4L2_BUF_TYPE_VIDEO_CAPTURE, &dqcap);
++	if (ret == -ETIMEDOUT)
++		status = VA_STATUS_ERROR_TIMEDOUT;
++	if (ret < 0 || dqcap.index >= V4L2R_ENC_BUFFER_COUNT ||
++	    (dqcap.flags & V4L2_BUF_FLAG_ERROR)) {
++		status = ret == -ETIMEDOUT ? VA_STATUS_ERROR_TIMEDOUT :
++			VA_STATUS_ERROR_ENCODING_ERROR;
++		goto fail_reset;
++	}
++	ret = encode_dqbuf(enc->fd, V4L2_BUF_TYPE_VIDEO_OUTPUT, &dqout);
++	if (ret < 0 || dqout.index >= V4L2R_ENC_BUFFER_COUNT ||
++	    (dqout.flags & V4L2_BUF_FLAG_ERROR)) {
++		status = ret == -ETIMEDOUT ? VA_STATUS_ERROR_TIMEDOUT :
++			VA_STATUS_ERROR_ENCODING_ERROR;
++		goto fail_reset;
++	}
++
++	size_t capacity = v4l2r_buffer_bytes(coded);
++	if (!dqcap.bytesused || dqcap.bytesused > capacity ||
++	    dqcap.bytesused > enc->cap[dqcap.index].length) {
++		seg->status = VA_CODED_BUF_STATUS_FRAME_SIZE_OVERFLOW;
++		status = VA_STATUS_ERROR_NOT_ENOUGH_BUFFER;
++		goto fail_reset;
++	}
++
++	memcpy(v4l2r_coded_payload(coded),
++	       enc->cap[dqcap.index].map, dqcap.bytesused);
++	seg->size = dqcap.bytesused;
++	seg->bit_offset = 0;
++	seg->status = 0;
++	seg->buf = v4l2r_coded_payload(coded);
++	seg->next = NULL;
++	enc->next_buf = (idx + 1u) % V4L2R_ENC_BUFFER_COUNT;
++
++	return VA_STATUS_SUCCESS;
++
++fail_reset:
++	encode_restart_queues(enc);
++fail_no_reset:
++	return status;
++}
++
++/* Allocate NV12 surface backing from a V4L2 encoder OUTPUT queue (exported as
++ * a dma-buf) when no decoder CAPTURE queue could provide standalone backing. */
++VAStatus v4l2r_encode_surface_backing(struct v4l2r_driver *drv,
++				      struct v4l2r_surface *surface,
++				      uint32_t pixelformat)
++{
++	if (pixelformat != V4L2_PIX_FMT_NV12 || !v4l2r_encoder_available(drv))
++		return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
++
++	for (unsigned int n = 0; n < drv->nb_encoders; n++) {
++		struct v4l2r_surface_backing *backing = NULL;
++		struct v4l2_format fmt = {
++			.type = V4L2_BUF_TYPE_VIDEO_OUTPUT,
++		};
++		struct v4l2_create_buffers create = {
++			.count = 1,
++			.memory = V4L2_MEMORY_MMAP,
++		};
++		struct v4l2_buffer buf = {
++			.type = V4L2_BUF_TYPE_VIDEO_OUTPUT,
++			.memory = V4L2_MEMORY_MMAP,
++		};
++		struct v4l2_exportbuffer exp = {
++			.type = V4L2_BUF_TYPE_VIDEO_OUTPUT,
++			.flags = O_RDWR | O_CLOEXEC,
++		};
++		int fd = open(drv->encoders[n].video_path,
++			      O_RDWR | O_CLOEXEC);
++		if (fd < 0)
++			continue;
++
++		fmt.fmt.pix.width = surface->width;
++		fmt.fmt.pix.height = surface->height;
++		fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_NV12;
++		if (ioctl(fd, VIDIOC_S_FMT, &fmt) < 0 ||
++		    fmt.fmt.pix.pixelformat != V4L2_PIX_FMT_NV12)
++			goto next;
++
++		create.format = fmt;
++		if (ioctl(fd, VIDIOC_CREATE_BUFS, &create) < 0 || !create.count)
++			goto next;
++
++		buf.index = create.index;
++		if (ioctl(fd, VIDIOC_QUERYBUF, &buf) < 0 || !buf.length)
++			goto next;
++
++		backing = calloc(1, sizeof(*backing));
++		if (!backing)
++			goto next;
++		for (unsigned int i = 0; i < VIDEO_MAX_PLANES; i++)
++			backing->dmabuf_fd[i] = -1;
++
++		exp.index = create.index;
++		if (ioctl(fd, VIDIOC_EXPBUF, &exp) < 0) {
++			free(backing);
++			goto next;
++		}
++
++		backing->pixelformat = V4L2_PIX_FMT_NV12;
++		backing->width = fmt.fmt.pix.width;
++		backing->height = fmt.fmt.pix.height;
++		backing->pitch = fmt.fmt.pix.bytesperline;
++		backing->nb_planes = 1;
++		backing->plane_size[0] = buf.length;
++		backing->dmabuf_fd[0] = exp.fd;
++		close(fd);
++		surface->backing = backing;
++		return VA_STATUS_SUCCESS;
++
++next:
++		close(fd);
++	}
++
++	return VA_STATUS_ERROR_OPERATION_FAILED;
++}
+diff --git a/src/meson.build b/src/meson.build
+index 380fabc41226af1c84be556f21be78a3332f4fdb..77b29978f018346aa88b25453d554d94e40a8829 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -6,6 +6,7 @@ driver_sources = files(
+   'context.c',
+   'convert.c',
+   'decode.c',
++  'encode_v4l2m2m.c',
+   'surface.c',
+   'buffer.c',
+   'image.c',
+diff --git a/src/surface.c b/src/surface.c
+index 3dff5dec1f674e9ed07bfab3f4d1d66ad281bfb0..fa184969c4316c68096be2cb48f9639f21b18731 100644
+--- a/src/surface.c
++++ b/src/surface.c
+@@ -122,6 +122,11 @@ VAStatus v4l2r_DestroySurfaces(VADriverContextP va_ctx, VASurfaceID *surface_lis
+ 				vpp_busy = true;
+ 				break;
+ 			}
++			if (ctx->in_picture && ctx->encode &&
++			    ctx->pic.target == surface) {
++				vpp_busy = true;
++				break;
++			}
+ 		}
+ 		pthread_mutex_unlock(&drv->mutex);
+ 		if (!surface)
+@@ -681,8 +686,13 @@ VAStatus v4l2r_surface_alloc_backing(struct v4l2r_driver *drv,
+ #endif
+ 	}
+ 
+-	return backing_alloc(drv, surface, surface->width, surface->height,
+-			     pixelformat);
++	VAStatus status = backing_alloc(drv, surface, surface->width,
++					surface->height, pixelformat);
++	/* Only fall back to an encoder OUTPUT queue when no decoder can supply
++	 * CAPTURE backing at all, so decode-surface error semantics are unchanged. */
++	if (status != VA_STATUS_SUCCESS && !drv->nb_decoders)
++		status = v4l2r_encode_surface_backing(drv, surface, pixelformat);
++	return status;
+ }
+ 
+ /*
+diff --git a/src/v4l2_request.h b/src/v4l2_request.h
+index 9a3cfbcf5d18398d29f48c4479dfb5b0da854dda..8bc48ab4b18d1eb464528de28f965aaf13592a37 100644
+--- a/src/v4l2_request.h
++++ b/src/v4l2_request.h
+@@ -58,6 +58,7 @@ static inline uint64_t v4l2r_now_ns(void)
+ #define V4L2R_STR_VENDOR		"v4l2-request (omarchy-m1-video " V4L2R_VERSION ")"
+ 
+ #define V4L2R_MAX_DECODERS		8
++#define V4L2R_MAX_ENCODERS		8
+ #define V4L2R_MAX_PIXELFORMATS		16
+ 
+ /* Number of OUTPUT (bitstream) buffers in the per-context circular queue. */
+@@ -82,6 +83,7 @@ static inline uint64_t v4l2r_now_ns(void)
+ struct v4l2r_driver;
+ struct v4l2r_context;
+ struct v4l2r_codec;
++struct v4l2r_encode;
+ 
+ bool v4l2r_trace_enabled(void);
+ void v4l2r_trace(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+@@ -387,6 +389,13 @@ static inline size_t v4l2r_buffer_bytes(const struct v4l2r_buffer *buf)
+ 	return (size_t)buf->element_size * buf->nb_elements;
+ }
+ 
++/* VAEncCodedBufferType maps to its leading VACodedBufferSegment; payload
++ * storage (element_size * nb_elements bytes) immediately follows the header. */
++static inline void *v4l2r_coded_payload(const struct v4l2r_buffer *buf)
++{
++	return (uint8_t *)buf->data + sizeof(VACodedBufferSegment);
++}
++
+ struct v4l2r_context {
+ 	struct v4l2r_driver *drv;
+ 	VAContextID id;
+@@ -456,6 +465,9 @@ struct v4l2r_context {
+ 	/* Video processing state for VAEntrypointVideoProc contexts; such
+ 	 * contexts have no codec, decoder device or queues. See convert.c. */
+ 	struct v4l2r_vpp *vpp;
++
++	/* Stateful V4L2 M2M H.264 encoder state for VAEntrypointEncSlice. */
++	struct v4l2r_encode *encode;
+ };
+ 
+ /*
+@@ -597,6 +609,12 @@ VAStatus v4l2r_config_dimensions(struct v4l2r_driver *drv,
+ 				const struct v4l2r_config *config,
+ 				struct v4l2r_dimensions *bounds);
+ 
++struct v4l2r_encoder {
++	char video_path[256];
++	char card[32];
++	struct v4l2r_dimensions dimensions;
++};
++
+ struct v4l2r_driver {
+ 	struct v4l2r_handles configs;
+ 	struct v4l2r_handles contexts;
+@@ -616,6 +634,10 @@ struct v4l2r_driver {
+ 	struct v4l2r_converter converter;
+ 	bool converter_probed;
+ 	bool has_converter;
++
++	struct v4l2r_encoder encoders[V4L2R_MAX_ENCODERS];
++	unsigned int nb_encoders;
++	bool encoder_probed;
+ };
+ 
+ void v4l2r_lock_surface_api(struct VADriverVTable *vtable);
+@@ -859,6 +881,22 @@ VAStatus v4l2r_QueryVideoProcPipelineCaps(VADriverContextP va_ctx,
+ 					  unsigned int num_filters,
+ 					  VAProcPipelineCaps *pipeline_caps);
+ 
++/* --- stateful V4L2 M2M H.264 encoding (encode_v4l2m2m.c) --- */
++
++bool v4l2r_encoder_available(struct v4l2r_driver *drv);
++VAStatus v4l2r_encode_config_dimensions(struct v4l2r_driver *drv,
++					struct v4l2r_dimensions *bounds);
++VAStatus v4l2r_encode_create(struct v4l2r_context *ctx);
++void v4l2r_encode_destroy(struct v4l2r_context *ctx);
++VAStatus v4l2r_encode_begin_picture(struct v4l2r_context *ctx,
++				    struct v4l2r_surface *target);
++VAStatus v4l2r_encode_render_buffer(struct v4l2r_context *ctx,
++				    struct v4l2r_buffer *buf);
++VAStatus v4l2r_encode_end_picture(struct v4l2r_context *ctx);
++VAStatus v4l2r_encode_surface_backing(struct v4l2r_driver *drv,
++				      struct v4l2r_surface *surface,
++				      uint32_t pixelformat);
++
+ /* --- surface helpers (surface.c) --- */
+ 
+ /* Make a surface's pixels available for reading: submit a held-back decode,

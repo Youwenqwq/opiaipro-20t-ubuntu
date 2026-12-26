@@ -7,14 +7,17 @@ CACHE="$WORK/cache"
 OUT="$WORK/out"
 ROOTFS="/tmp/rootfs"
 
+KERNEL_PROFILE="${KERNEL_PROFILE:-vendor-5.10}"
 UBUNTU_RELEASE="${UBUNTU_RELEASE:-24.04.5}"
 UBUNTU_SERIES="${UBUNTU_SERIES:-24.04}"
 BASE_TAR="$CACHE/ubuntu-base-${UBUNTU_RELEASE}-base-arm64.tar.gz"
 BASE_URL="https://cdimage.ubuntu.com/ubuntu-base/releases/${UBUNTU_SERIES}/release/ubuntu-base-${UBUNTU_RELEASE}-base-arm64.tar.gz"
 VENDOR_TAR="$WORK/vendor/ascend-310b1-25.2.0.tar.gz"
 HEADERS_DEB="$WORK/vendor/linux-headers-linux-5.10.0_1.0_arm64.deb"
-HWMON_SRC="$WORK/patches/opiai_hwmon"
-OVERLAY="$WORK/rootfs-overlay"
+HWMON_SRC="$WORK/profiles/vendor-5.10/opiai_hwmon"
+SHARED_OVERLAY="$WORK/rootfs-overlay"
+PROFILE_DIR="$WORK/profiles/$KERNEL_PROFILE"
+PROFILE_OVERLAY="$PROFILE_DIR/rootfs-overlay"
 
 cleanup() {
     for m in dev/pts dev proc sys run; do
@@ -25,7 +28,6 @@ trap cleanup EXIT
 
 mkdir -p "$CACHE" "$OUT"
 
-# Install host-container build tools (curl, e2fsprogs, and gcc/make for opiai_hwmon.ko)
 export DEBIAN_FRONTEND=noninteractive
 if [ "${APT_MIRROR:-}" = "ustc" ]; then
     echo "==> Using USTC mirror during build (will restore official Ubuntu sources in final image)"
@@ -35,9 +37,9 @@ apt-get update -qq
 apt-get install -y -qq --no-install-recommends \
     ca-certificates curl e2fsprogs gcc make libc6-dev bison flex libssl-dev kmod >/dev/null
 
-# 1. Build Linux native opiai_hwmon.ko from source against extracted vendor 5.10.0+ headers
+# 1. vendor-5.10 only: build Linux native opiai_hwmon.ko from source against vendor 5.10.0+ headers
 HWMON_KO=""
-if [ -f "$HEADERS_DEB" ] && [ -d "$HWMON_SRC" ]; then
+if [ "$KERNEL_PROFILE" = "vendor-5.10" ] && [ -f "$HEADERS_DEB" ] && [ -d "$HWMON_SRC" ]; then
     echo "==> Building opiai_hwmon.ko from source"
     dpkg -i "$HEADERS_DEB" >/dev/null
     shopt -s nullglob
@@ -71,11 +73,11 @@ mount -t proc proc "$ROOTFS/proc"
 mount -t sysfs sysfs "$ROOTFS/sys"
 mount -t tmpfs tmpfs "$ROOTFS/run"
 
-echo "==> Installing minimal Ubuntu packages inside arm64 chroot"
+echo "==> Installing minimal Ubuntu packages inside arm64 chroot ($KERNEL_PROFILE)"
 if [ "${APT_MIRROR:-}" = "ustc" ]; then
     sed -i -E 's|https?://ports\.ubuntu\.com/ubuntu-ports|http://mirrors.ustc.edu.cn/ubuntu-ports|g; s|https?://archive\.ubuntu\.com/ubuntu|http://mirrors.ustc.edu.cn/ubuntu|g' "$ROOTFS/etc/apt/sources.list.d/ubuntu.sources" 2>/dev/null || true
 fi
-chroot "$ROOTFS" /usr/bin/env DEBIAN_FRONTEND=noninteractive bash -e << 'CHROOT_EOF'
+chroot "$ROOTFS" /usr/bin/env DEBIAN_FRONTEND=noninteractive KERNEL_PROFILE="$KERNEL_PROFILE" bash -e << 'CHROOT_EOF'
 apt-get update
 apt-get install -y --no-install-recommends \
     systemd \
@@ -118,25 +120,30 @@ if id ubuntu >/dev/null 2>&1; then
     userdel -r ubuntu 2>/dev/null || true
 fi
 
-# Ascend service accounts (exact UIDs/GIDs required by DaVinci driver stack)
-groupadd -g 1000 HwHiAiUser
-useradd -m -u 1000 -g 1000 -s /usr/sbin/nologin HwHiAiUser
-groupadd -g 1100 HwSysUser
-useradd -M -u 1100 -g 1100 -s /usr/sbin/nologin HwSysUser
-groupadd -g 1101 HwDmUser
-useradd -M -u 1101 -g 1101 -s /usr/sbin/nologin HwDmUser
-groupadd -g 1102 HwBaseUser
-useradd -M -u 1102 -g 1102 -s /usr/sbin/nologin HwBaseUser
-usermod -aG HwBaseUser,HwHiAiUser HwDmUser
+if [ "$KERNEL_PROFILE" = "vendor-5.10" ]; then
+    # Ascend service accounts (exact UIDs/GIDs required by DaVinci driver stack)
+    groupadd -g 1000 HwHiAiUser
+    useradd -m -u 1000 -g 1000 -s /usr/sbin/nologin HwHiAiUser
+    groupadd -g 1100 HwSysUser
+    useradd -M -u 1100 -g 1100 -s /usr/sbin/nologin HwSysUser
+    groupadd -g 1101 HwDmUser
+    useradd -M -u 1101 -g 1101 -s /usr/sbin/nologin HwDmUser
+    groupadd -g 1102 HwBaseUser
+    useradd -M -u 1102 -g 1102 -s /usr/sbin/nologin HwBaseUser
+    usermod -aG HwBaseUser,HwHiAiUser HwDmUser
 
-# Standard default user: ubuntu / ubuntu (force password change on first login)
-groupadd -g 1001 ubuntu
-useradd -m -u 1001 -g 1001 -s /bin/bash -G sudo,HwHiAiUser,HwBaseUser,dialout,adm ubuntu
+    groupadd -g 1001 ubuntu
+    useradd -m -u 1001 -g 1001 -s /bin/bash -G sudo,HwHiAiUser,HwBaseUser,dialout,adm ubuntu
+else
+    # Clean mainline rootfs: standard ubuntu user with media/GPU groups, zero Huawei accounts
+    groupadd -g 1000 ubuntu
+    useradd -m -u 1000 -g 1000 -s /bin/bash -G sudo,audio,video,render,input,dialout,adm ubuntu
+fi
+
 echo "ubuntu:ubuntu" | chpasswd
 chage -d 0 ubuntu
 passwd -l root
 
-# Remove baked SSH host keys; unique keys are generated on first boot
 rm -f /etc/ssh/ssh_host_*_key*
 
 apt-get clean
@@ -147,54 +154,73 @@ if [ "${APT_MIRROR:-}" = "ustc" ]; then
     sed -i -E 's|http://mirrors\.ustc\.edu\.cn/ubuntu-ports|http://ports.ubuntu.com/ubuntu-ports|g; s|http://mirrors\.ustc\.edu\.cn/ubuntu|http://archive.ubuntu.com/ubuntu|g' "$ROOTFS/etc/apt/sources.list.d/ubuntu.sources" 2>/dev/null || true
 fi
 
-echo "==> Injecting Ascend 310B1 25.2.0 vendor bundle"
-mkdir -p "$ROOTFS/lib64"
-tar --numeric-owner --keep-directory-symlink -xzpf "$VENDOR_TAR" -C "$ROOTFS"
-ln -sf /lib/ld-linux-aarch64.so.1 "$ROOTFS/lib64/ld-linux-aarch64.so.1"
-chmod -R a+rX "$ROOTFS/etc/mdc"
+if [ "$KERNEL_PROFILE" = "vendor-5.10" ]; then
+    echo "==> Injecting Ascend 310B1 25.2.0 vendor bundle"
+    mkdir -p "$ROOTFS/lib64"
+    tar --numeric-owner --keep-directory-symlink -xzpf "$VENDOR_TAR" -C "$ROOTFS"
+    ln -sf /lib/ld-linux-aarch64.so.1 "$ROOTFS/lib64/ld-linux-aarch64.so.1"
+    chmod -R a+rX "$ROOTFS/etc/mdc"
 
-# Enforce exact Ascend daemon & config ownerships
-chown 1102:1102 "$ROOTFS/usr/bin/mdc/base-plat/process-manager/proc_launcher" "$ROOTFS/usr/bin/mdc/base-plat/aosservice/iammgr"
-chown 1000:1000 "$ROOTFS/var/slogd" "$ROOTFS/var/sklogd" "$ROOTFS/var/tsdaemon" "$ROOTFS/var/log-daemon" "$ROOTFS/var/queue_schedule" "$ROOTFS/etc/slog.conf"
-chown 1101:1101 "$ROOTFS/etc/sys_version.conf"
-chown 0:1000 "$ROOTFS/var/tsch_fw.bin"
-chmod 444 "$ROOTFS/var/tsch_fw.bin" "$ROOTFS/var/native_packages.xml"
-chmod 550 "$ROOTFS/var/teecd" "$ROOTFS/var/tlogcat" "$ROOTFS/var/slogd" "$ROOTFS/var/sklogd" "$ROOTFS/var/tsdaemon" "$ROOTFS/var/log-daemon" "$ROOTFS/var/queue_schedule"
-chmod 644 "$ROOTFS/etc/systemd/system/start-davinci.service"
-mkdir -p "$ROOTFS/home/HwHiAiUser/hdcd/device0"
-chown -R 1000:1000 "$ROOTFS/home/HwHiAiUser/hdcd"
+    chown 1102:1102 "$ROOTFS/usr/bin/mdc/base-plat/process-manager/proc_launcher" "$ROOTFS/usr/bin/mdc/base-plat/aosservice/iammgr"
+    chown 1000:1000 "$ROOTFS/var/slogd" "$ROOTFS/var/sklogd" "$ROOTFS/var/tsdaemon" "$ROOTFS/var/log-daemon" "$ROOTFS/var/queue_schedule" "$ROOTFS/etc/slog.conf"
+    chown 1101:1101 "$ROOTFS/etc/sys_version.conf"
+    chown 0:1000 "$ROOTFS/var/tsch_fw.bin"
+    chmod 444 "$ROOTFS/var/tsch_fw.bin" "$ROOTFS/var/native_packages.xml"
+    chmod 550 "$ROOTFS/var/teecd" "$ROOTFS/var/tlogcat" "$ROOTFS/var/slogd" "$ROOTFS/var/sklogd" "$ROOTFS/var/tsdaemon" "$ROOTFS/var/log-daemon" "$ROOTFS/var/queue_schedule"
+    chmod 644 "$ROOTFS/etc/systemd/system/start-davinci.service"
+    mkdir -p "$ROOTFS/home/HwHiAiUser/hdcd/device0"
+    chown -R 1000:1000 "$ROOTFS/home/HwHiAiUser/hdcd"
 
-# Install freshly compiled opiai_hwmon.ko
-if [ -n "$HWMON_KO" ] && [ -f "$HWMON_KO" ]; then
-    mkdir -p "$ROOTFS/lib/modules/5.10.0+/extra"
-    cp "$HWMON_KO" "$ROOTFS/lib/modules/5.10.0+/extra/opiai_hwmon.ko"
-    chmod 644 "$ROOTFS/lib/modules/5.10.0+/extra/opiai_hwmon.ko"
+    if [ -n "$HWMON_KO" ] && [ -f "$HWMON_KO" ]; then
+        mkdir -p "$ROOTFS/lib/modules/5.10.0+/extra"
+        cp "$HWMON_KO" "$ROOTFS/lib/modules/5.10.0+/extra/opiai_hwmon.ko"
+        chmod 644 "$ROOTFS/lib/modules/5.10.0+/extra/opiai_hwmon.ko"
+    fi
 fi
 
-echo "==> Applying declarative rootfs-overlay"
-cp -R --no-preserve=ownership "$OVERLAY/." "$ROOTFS/"
+echo "==> Applying shared rootfs-overlay"
+cp -R --no-preserve=ownership "$SHARED_OVERLAY/." "$ROOTFS/"
 chmod 600 "$ROOTFS/etc/netplan/01-opiai-net.yaml"
-chmod 440 "$ROOTFS/etc/sudoers.d/ascend-hwhiai"
-chmod 755 "$ROOTFS/usr/local/sbin/opiai-firstboot-resize.sh" "$ROOTFS/usr/local/bin/opiai-npu"
+chmod 755 "$ROOTFS/usr/local/sbin/opiai-firstboot-resize.sh"
+
+if [ -d "$PROFILE_OVERLAY" ]; then
+    echo "==> Applying profile overlay ($KERNEL_PROFILE)"
+    cp -R --no-preserve=ownership "$PROFILE_OVERLAY/." "$ROOTFS/"
+fi
+
+if [ "$KERNEL_PROFILE" = "vendor-5.10" ]; then
+    chmod 440 "$ROOTFS/etc/sudoers.d/ascend-hwhiai"
+    chmod 755 "$ROOTFS/usr/local/bin/opiai-npu"
+elif [ "$KERNEL_PROFILE" = "mainline-7.3" ]; then
+    echo "==> Installing ALSA UCM2 profile (hi1910b)"
+    mkdir -p "$ROOTFS/usr/share/alsa/ucm2/conf.d/hi1910b"
+    cp -a "$PROFILE_DIR/userspace/alsa-ucm2/hi1910b/." "$ROOTFS/usr/share/alsa/ucm2/conf.d/hi1910b/"
+fi
 
 echo "==> Enabling services and refreshing ldconfig"
-chroot "$ROOTFS" /bin/bash -e << 'CHROOT_EOF'
+chroot "$ROOTFS" /usr/bin/env KERNEL_PROFILE="$KERNEL_PROFILE" /bin/bash -e << 'CHROOT_EOF'
 ldconfig
 systemctl enable ssh.service || systemctl enable ssh.socket
 systemctl enable systemd-networkd.service
 systemctl enable systemd-resolved.service
 systemctl enable systemd-timesyncd.service
-systemctl enable start-davinci.service
-systemctl enable opiai-hwmon.service
 systemctl enable opiai-ssh-keygen.service
 systemctl enable opiai-firstboot-resize.service
+if [ "$KERNEL_PROFILE" = "vendor-5.10" ]; then
+    systemctl enable start-davinci.service
+    systemctl enable opiai-hwmon.service
+fi
 ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
 CHROOT_EOF
 
 cleanup
 
 echo "==> Verifying critical system ownership and permissions"
-for p in / /usr /usr/local /usr/local/sbin /usr/local/Ascend /etc /etc/systemd /etc/systemd/system /lib64; do
+CHECK_DIRS=(/ /usr /usr/local /usr/local/sbin /etc /etc/systemd /etc/systemd/system)
+if [ "$KERNEL_PROFILE" = "vendor-5.10" ]; then
+    CHECK_DIRS+=(/usr/local/Ascend /lib64)
+fi
+for p in "${CHECK_DIRS[@]}"; do
     owner=$(stat -c "%u:%g" "$ROOTFS$p")
     if [ "$owner" != "0:0" ]; then
         echo "ERROR: $p has unexpected owner $owner (expected 0:0)" >&2

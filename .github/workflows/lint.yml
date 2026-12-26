@@ -10,6 +10,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Run shellcheck
-        run: shellcheck -x build.sh scripts/*.sh rootfs-overlay/usr/local/sbin/*.sh rootfs-overlay/usr/local/bin/opiai-npu
+        run: shellcheck -x build.sh scripts/*.sh profiles/mainline-7.3/*.sh rootfs-overlay/usr/local/sbin/*.sh profiles/vendor-5.10/rootfs-overlay/usr/local/bin/opiai-npu
       - name: Check Python scripts syntax
-        run: python3 -m py_compile scripts/patch_dt_cgroupv2.py
+        run: python3 -m py_compile scripts/patch_dt_cgroupv2.py profiles/mainline-7.3/pack_image.py
