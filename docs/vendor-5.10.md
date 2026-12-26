@@ -5,7 +5,7 @@
 ## 特性
 
 - **Linux 原生温度与风扇驱动 (`opiai_hwmon.ko`)**：构建时从 `profiles/vendor-5.10/opiai_hwmon/` 现场编译，直接读取 LPM3 共享内存（`0x03120000`）与硬件 PWM，暴露 `/sys/class/thermal/thermal_zone0/temp` 和 `/sys/class/hwmon`，0.00 Load 占用，NPU 模式与纯 ARM 盒子模式下均可自动温控。
-  - `opiai-hwmon.service` 只在运行 `5.10.0+` 时加载该版本的模块，不依赖平台设备名。7.3 内核已有内置温控驱动，不应加载原厂内核模块。
+  - `opiai-hwmon.service` 仅在 `5.10.0+` 内核下加载该模块，避免与 7.3 内置温控驱动冲突。
 - **Ubuntu 26.04 cgroup v2 适配**：使用 `--release 26.04` 时，`scripts/patch_dt_cgroupv2.py` 会原位将 `dt.img` 的 `bootargs` 改为 `systemd.unified_cgroup_hierarchy=1` 并重算 3 段 SHA-256 校验和。
 - **极简纯净**：无桌面、无 Snap、无预装 Conda/CANN，移除 `p3 /exchange` 挂载坑，内置 `systemd-timesyncd` 与通配 Netplan（同时兼容 5.10 `eth*` 与 7.3 `enP*` 网卡命名）。
 
