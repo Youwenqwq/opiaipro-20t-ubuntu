@@ -8,7 +8,7 @@ init_kbuild() {
     export ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- LOCALVERSION="-hi1910b-${revision:0:12}"
     KBUILD_BUILD_TIMESTAMP=$(LC_ALL=C date -u -d "@$epoch" '+%a %b %d %T UTC %Y')
     export KBUILD_BUILD_TIMESTAMP KBUILD_BUILD_USER=builder KBUILD_BUILD_HOST=hi1910b KBUILD_BUILD_VERSION=1
-    cd /src
+    cd /src || exit 1
 }
 
 kmake() { make -s O="$obj" -j"$jobs" "$@"; }
