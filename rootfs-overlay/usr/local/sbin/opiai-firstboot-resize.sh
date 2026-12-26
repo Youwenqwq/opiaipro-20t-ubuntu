@@ -13,7 +13,9 @@ PARTNUM=$(cat "/sys/class/block/$(basename "$ROOT_PART")/partition")
 if [ -n "$DISK" ] && [ -n "$PARTNUM" ]; then
     sgdisk -e "/dev/$DISK" || true
     growpart "/dev/$DISK" "$PARTNUM" || true
-    resize2fs "$ROOT_PART" || true
+    # Use systemd-growfs (EXT4_IOC_RESIZE_FS on mountpoint) instead of resize2fs
+    # so online resize works with CONFIG_BLK_DEV_WRITE_MOUNTED=n on mainline 7.3.
+    /usr/lib/systemd/systemd-growfs /
 fi
 
 mkdir -p /var/lib

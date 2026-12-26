@@ -42,6 +42,7 @@
   - Chromium 硬解可稳跑 **4K60**（0 报错、0 字节 CMA）。
   - `mpv` 使用 `vo=dmabuf-wayland` 播放 4K30 8-bit SDR（`NV12`）可 0 掉帧；但 `mpv 0.41` 的 OSC 控制栏会触发 GNOME 50 Mutter 的 `wl_buffer.release` 滞后，如需保留控制条避免冻结可配置 `wayland-present=no`（或设为 `osc=no`）。
   - 4K30 10-bit HDR（`P010`，24 MiB/帧线性）在全屏 1080p 渲染下受单核 Mali-G52 带宽限制，极限约 17–20 FPS（窗口化可达满帧）；VDP `V0` 硬件图层仅支持 8-bit `NV12`。
+- **RTL8821CU USB 并发初始化竞态**：`btusb` 与 `rtw88_8821cu` 共享同一颗 USB 2.0 组合芯片（`hiusbc2`），冷启并发访问时偶现 `write register 0x5 failed with -71`（`EPROTO`），极少数情况下会导致 `usb 3-1` 挂死；重启后 Wi-Fi（2.4/5 GHz）与蓝牙扫描均恢复正常。
 - **双槽安全**：`assemble_img.sh` 在 `mainline-7.3` 模式下仅将 `Image-7.3` 与 DTB 打包写入主槽（`0x01000000` / `0x03800000`），不会修改备槽（`0x09000000` / `0x0B800000`）。
 
 ## 单独构建内核与打包

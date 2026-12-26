@@ -108,6 +108,8 @@ apt-get install -y --no-install-recommends \
     usbutils \
     rfkill \
     wpasupplicant \
+    wireless-regdb \
+    alsa-ucm-conf \
     bash-completion \
     cron \
     procps
