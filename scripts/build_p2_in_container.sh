@@ -195,6 +195,24 @@ elif [ "$KERNEL_PROFILE" = "mainline-7.3" ]; then
     echo "==> Installing ALSA UCM2 profile (hi1910b)"
     mkdir -p "$ROOTFS/usr/share/alsa/ucm2/conf.d/hi1910b"
     cp -a "$PROFILE_DIR/userspace/alsa-ucm2/hi1910b/." "$ROOTFS/usr/share/alsa/ucm2/conf.d/hi1910b/"
+
+    echo "==> Installing Realtek firmware from upstream linux-firmware (r8169, rtw88, btrtl)"
+    FW_BASE_URL="https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain"
+    for fw in \
+        rtl_nic/rtl8125b-2.fw \
+        rtw88/rtw8821c_fw.bin \
+        rtl_bt/rtl8821c_fw.bin \
+        rtl_bt/rtl8821c_config.bin; do
+        fw_cache="$CACHE/firmware/$fw"
+        fw_dst="$ROOTFS/lib/firmware/$fw"
+        if [ ! -f "$fw_cache" ]; then
+            mkdir -p "$(dirname "$fw_cache")"
+            curl -fL --retry 3 -o "$fw_cache" "$FW_BASE_URL/$fw"
+        fi
+        mkdir -p "$(dirname "$fw_dst")"
+        cp "$fw_cache" "$fw_dst"
+        chmod 644 "$fw_dst"
+    done
 fi
 
 echo "==> Enabling services and refreshing ldconfig"
