@@ -196,7 +196,7 @@ if [ "$KERNEL_PROFILE" = "vendor-5.10" ]; then
 elif [ "$KERNEL_PROFILE" = "mainline-7.3" ]; then
     echo "==> Installing ALSA UCM2 profile (hi1910b)"
     mkdir -p "$ROOTFS/usr/share/alsa/ucm2/conf.d/hi1910b"
-    cp -a "$PROFILE_DIR/userspace/alsa-ucm2/hi1910b/." "$ROOTFS/usr/share/alsa/ucm2/conf.d/hi1910b/"
+    cp -R --no-preserve=ownership "$PROFILE_DIR/userspace/alsa-ucm2/hi1910b/." "$ROOTFS/usr/share/alsa/ucm2/conf.d/hi1910b/"
 
     echo "==> Installing Realtek firmware from upstream linux-firmware (r8169, rtw88, btrtl)"
     FW_BASE_URL="https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain"
