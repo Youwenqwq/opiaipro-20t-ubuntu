@@ -2,11 +2,12 @@
 Description=Boot Hi1910B NPU TS firmware (experimental mainline-7.3-npu)
 After=systemd-udevd.service
 ConditionPathExists=/lib/firmware/hi1910b/tsch_fw.bin
-ConditionPathExists=/sys/bus/platform/devices/500040000.ts/boot
+ConditionPathExists=/sys/bus/platform/devices/500040000.ts
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+ExecStartPre=/sbin/modprobe hi1910b_npu_ts
 ExecStart=/bin/sh -c 'echo 1 > /sys/bus/platform/devices/500040000.ts/boot'
 
 [Install]
