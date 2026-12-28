@@ -1,0 +1,1 @@
+KERNEL=="hi1910b-npu", SUBSYSTEM=="misc", MODE="0660", GROUP="npu"

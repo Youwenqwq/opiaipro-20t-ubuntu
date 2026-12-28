@@ -1,0 +1,17 @@
+[package]
+name = "hi1910b-npu"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency Rust NPU runtime and .om executor for Hi1910B (Orange Pi AI Pro 20T)"
+license = "GPL-2.0-only"
+
+[[bin]]
+name = "hi1910b-npu"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

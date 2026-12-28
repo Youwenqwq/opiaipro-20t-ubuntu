@@ -51,13 +51,14 @@ while [ $# -gt 0 ]; do
             : "${KERNEL_REF:?--kernel-ref requires a revision}"
             ;;
         -h|--help)
-            echo "Usage: $0 [official_20250922.img.xz] [--kernel vendor-5.10|mainline-7.3] [--release 24.04|26.04] [--compress] [--mirror ustc]"
+            echo "Usage: $0 [official_20250922.img.xz] [--kernel vendor-5.10|mainline-7.3|mainline-7.3-npu] [--release 24.04|26.04] [--compress] [--mirror ustc]"
             echo ""
             echo "Builds a clean, reproducible Ubuntu Minimal image for Orange Pi AI Pro 20T."
             echo ""
             echo "Options:"
-            echo "  --kernel vendor-5.10|mainline-7.3   Kernel profile (aliases: 5.10, npu, 7.3, mainline; default: vendor-5.10)"
-            echo "  --kernel-src <dir>                  Use a local linux-hi1910b checkout (mainline-7.3 only)"
+            echo "  --kernel vendor-5.10|mainline-7.3|mainline-7.3-npu"
+            echo "                                      Kernel profile (aliases: 5.10, npu, 7.3, mainline, 7.3-npu, mainline-npu; default: vendor-5.10)"
+            echo "  --kernel-src <dir>                  Use a local linux-hi1910b checkout (mainline-7.3* only)"
             echo "  --kernel-ref <ref>                  Override the pinned kernel commit, or verify --kernel-src"
             echo "  --release 24.04|26.04               Ubuntu LTS series (default: 24.04)"
             echo "  --mirror ustc                       Use USTC mirror during build (restored in final image)"
@@ -76,8 +77,11 @@ case "$KERNEL_PROFILE" in
     mainline-7.3|7.3|mainline)
         KERNEL_PROFILE="mainline-7.3"
         ;;
+    mainline-7.3-npu|7.3-npu|mainline-npu)
+        KERNEL_PROFILE="mainline-7.3-npu"
+        ;;
     *)
-        echo "Error: unsupported --kernel '$KERNEL_PROFILE' (supported: vendor-5.10, mainline-7.3)" >&2
+        echo "Error: unsupported --kernel '$KERNEL_PROFILE' (supported: vendor-5.10, mainline-7.3, mainline-7.3-npu)" >&2
         exit 1
         ;;
 esac
@@ -117,10 +121,10 @@ if [ "$NEED_EXTRACT" = "1" ]; then
 fi
 
 # 2. Resolve the pinned kernel or a clean local override.
-if [ "$KERNEL_PROFILE" = "mainline-7.3" ]; then
+if [ "$KERNEL_PROFILE" = "mainline-7.3" ] || [ "$KERNEL_PROFILE" = "mainline-7.3-npu" ]; then
     image_rev=$("$REPO_DIR/scripts/image-revision.sh")
     export KERNEL_SRC KERNEL_REF
-    OUT_DIR="$REPO_DIR/out" "$REPO_DIR/profiles/mainline-7.3/build_kernel.sh"
+    OUT_DIR="$REPO_DIR/out" KERNEL_PROFILE="$KERNEL_PROFILE" "$REPO_DIR/profiles/mainline-7.3/build_kernel.sh"
     printf '%s\n' "$image_rev" > "$REPO_DIR/out/image.rev"
 fi
 

@@ -11,6 +11,8 @@ COMPRESS="${COMPRESS:-0}"
 
 if [ "$KERNEL_PROFILE" = "mainline-7.3" ]; then
     DEFAULT_OUT="$REPO_DIR/out/opiaipro_20t_ubuntu${UBUNTU_SERIES}_linux7.3_arm64.img"
+elif [ "$KERNEL_PROFILE" = "mainline-7.3-npu" ]; then
+    DEFAULT_OUT="$REPO_DIR/out/opiaipro_20t_ubuntu${UBUNTU_SERIES}_linux7.3_npu_arm64.img"
 else
     DEFAULT_OUT="$REPO_DIR/out/opiaipro_20t_ubuntu${UBUNTU_SERIES}_minimal_arm64.img"
 fi
@@ -43,7 +45,7 @@ TOTAL_BYTES=$(( TOTAL_SECTORS * 512 ))
 BOOT_HEAD_SRC="$BOOT_HEAD"
 BOOT_HEAD_TMP=""
 
-if [ "$KERNEL_PROFILE" = "mainline-7.3" ]; then
+if [ "$KERNEL_PROFILE" = "mainline-7.3" ] || [ "$KERNEL_PROFILE" = "mainline-7.3-npu" ]; then
     out=$REPO_DIR/out
     IMAGE_73=$out/Image-7.3
     DTB_73=$out/hi1910b-orangepi-aipro-20t.dtb
@@ -53,7 +55,11 @@ if [ "$KERNEL_PROFILE" = "mainline-7.3" ]; then
         exit 1
     fi
     # Check the exact expected set, not just the entries left in a manifest.
-    if ! (cd "$out" && sha256sum "${IMAGE_73##*/}" "${DTB_73##*/}" kernel.rev) | cmp -s "$out/kernel.sha256" -; then
+    EXPECTED_FILES=("${IMAGE_73##*/}" "${DTB_73##*/}" kernel.rev)
+    if [ "$KERNEL_PROFILE" = "mainline-7.3-npu" ]; then
+        EXPECTED_FILES+=(modules-7.3.tar.gz)
+    fi
+    if ! (cd "$out" && sha256sum "${EXPECTED_FILES[@]}") | cmp -s "$out/kernel.sha256" -; then
         echo "Kernel or DTB checksum mismatch; rebuild the kernel pair." >&2
         exit 1
     fi

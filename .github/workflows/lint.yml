@@ -20,6 +20,9 @@ jobs:
       - name: Check Python scripts syntax
         run: |
           python3 -m py_compile scripts/patch_dt_cgroupv2.py profiles/mainline-7.3/pack_image.py
+      - name: Test hi1910b-npu / npu-smi Rust CLI
+        run: |
+          cargo test --manifest-path profiles/mainline-7.3-npu/userspace/hi1910b-npu/Cargo.toml --offline
       - name: Build pinned Image and DTB without firmware
         env:
           GIT_TERMINAL_PROMPT: 0

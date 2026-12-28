@@ -1,9 +1,10 @@
 # Orange Pi AI Pro 20T — Ubuntu Image Builder
 
-为 **Orange Pi AI Pro 20T（Hi1910B / Ascend 310B1）** 构建 **Ubuntu 24.04.5 LTS** / **Ubuntu 26.04.1 LTS** 系统镜像，支持两条内核路线：
+为 **Orange Pi AI Pro 20T（Hi1910B / Ascend 310B1）** 构建 **Ubuntu 24.04.5 LTS** / **Ubuntu 26.04.1 LTS** 系统镜像，支持三条内核配置：
 
 - **`vendor-5.10`（默认）**：保留原厂 Linux `5.10.0+` 内核与 Ascend 310B1 25.2.0 驱动栈，完整支持 NPU 与 CANN 9.2.5。
 - **`mainline-7.3`**：基于 [linux-hi1910b](https://github.com/Youwenqwq/linux-hi1910b) 的 Linux 7.3 板级移植，根文件系统不含华为闭源驱动或内核模块，适合桌面、硬件编解码与虚拟化。
+- **`mainline-7.3-npu`（试验性）**：基于 `linux-hi1910b` 的 `hi1910b-7.3-npu` 分支，在主线 7.3 基础上集成开源 NPU TS/STARS 驱动（`hi1910b_npu_ts.ko`）、非 root `npu` 设备权限以及零依赖 Rust 工具 `hi1910b-npu` / `npu-smi`（`.om` 执行与实时硬件监控）。运行 NPU 仍需用户提供原厂 `tsch_fw.bin` 固件。
 
 本仓库本身不包含任何华为闭源二进制文件或预编译内核模块；`boot_head.bin`（及 `vendor-5.10` 所需的 NPU 驱动包）在构建时从你本地提供的官方 `20250922` 镜像提取。
 
@@ -15,7 +16,7 @@
 | rootfs 闭源驱动 | 含 Ascend 310B1 25.2.0 驱动 | **零华为闭源驱动** |
 | CPU / 虚拟化 | 4 核（NPU 模式保留 1 核给 AICPU） | 4 核 EL2 + **KVM** (`/dev/kvm`) + PMUv3 |
 | 内存 / CMA | 24 GiB 统一内存 + Hugepages | 24 GiB；CMA 默认池 256 MiB，另有 512 MiB 可复用 HMI 池 |
-| **DaVinci NPU / CANN** | **支持**（`npu-smi`、CANN 9.2.5） | 不支持 |
+| **DaVinci NPU / CANN** | **支持**（`npu-smi`、CANN 9.2.5） | 不支持（试验性支持见 `mainline-7.3-npu`） |
 | GPU (ARM Mali-G52) | 闭源方案 | 主线 **`panfrost`**（Mesa OpenGL ES 3.1） |
 | HDMI 显示 | 基础输出 | **双屏原生 HDMI**（HDMI0 4K60 / 1080p120 + HDMI1 1080p60）、`G2` 硬件光标、10-bit Deep Color |
 | 硬件视频解码 (VDEC) | 闭源 DVPP | **4 核 V4L2 Stateless 池**（H.264 / HEVC 8-bit `NV12`、HEVC Main10 `P010`，零 CMA，57/57 合规） |
@@ -48,6 +49,9 @@
 # 3) mainline-7.3 + Ubuntu 26.04.1 LTS（首次构建也可直接运行这条命令）
 ./build.sh /path/to/opiaipro_20t_ubuntu22.04_minimal_aarch64_20250922.img.xz \
     --kernel mainline-7.3 --release 26.04 --mirror ustc --compress
+
+# 4) mainline-7.3-npu（试验性，含开源 NPU 驱动与 npu-smi）+ Ubuntu 26.04.1 LTS
+./build.sh --kernel mainline-7.3-npu --release 26.04 --mirror ustc --compress
 ```
 
 首次运行会将 `boot_head.bin`（及 `vendor-5.10` 资产）缓存在 `vendor/`，后续构建可省略官方镜像路径。
@@ -69,10 +73,11 @@
 
 ```text
 .
-├── build.sh                          # 统一构建入口（--kernel vendor-5.10|mainline-7.3 --release 24.04|26.04）
+├── build.sh                          # 统一构建入口（--kernel vendor-5.10|mainline-7.3|mainline-7.3-npu --release 24.04|26.04）
 ├── profiles/
 │   ├── vendor-5.10/                  # 原厂 5.10 + Ascend NPU（opiai_hwmon 模块 + 专属 overlay）
-│   └── mainline-7.3/                 # 固定内核版本、启动槽打包器、用户态资源与 overlay
+│   ├── mainline-7.3/                 # 固定内核版本、启动槽打包器、用户态资源与 overlay
+│   └── mainline-7.3-npu/             # 试验性主线 NPU 配置（kernel.rev、hi1910b-npu/npu-smi 源码、udev 与服务）
 ├── docker/kernel/                    # ARM64 交叉编译环境
 ├── tests/                            # 板上硬件自检与并发编解码回归
 ├── rootfs-overlay/                   # 双内核共享配置（fstab、通配 netplan、ssh-keygen、自动扩容）

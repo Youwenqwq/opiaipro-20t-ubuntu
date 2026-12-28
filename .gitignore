@@ -16,3 +16,5 @@ __pycache__/
 *.symvers
 .*.cmd
 .tmp_versions/
+profiles/mainline-7.3-npu/userspace/hi1910b-npu/target/
+profiles/mainline-7.3-npu/userspace/hi1910b-npu/Cargo.lock

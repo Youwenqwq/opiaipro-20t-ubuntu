@@ -3,6 +3,7 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd -P)
 repo=${LINUX_HI1910B_REPO:-https://github.com/Youwenqwq/linux-hi1910b.git}
+profile=${KERNEL_PROFILE:-mainline-7.3}
 ref=${KERNEL_REF:-}
 
 require_clean() {
@@ -18,7 +19,7 @@ if [[ -n ${KERNEL_SRC:-} ]]; then
     src=$(cd "$KERNEL_SRC" && pwd -P)
 else
     if [[ -z $ref ]]; then
-        read -r ref < "$root/profiles/mainline-7.3/kernel.rev"
+        read -r ref < "$root/profiles/$profile/kernel.rev"
         [[ $ref =~ ^[a-f0-9]{40}$ ]] || { echo 'Invalid kernel.rev' >&2; exit 1; }
     fi
     sibling=$root/../linux-hi1910b

@@ -16,8 +16,10 @@ VENDOR_TAR="$WORK/vendor/ascend-310b1-25.2.0.tar.gz"
 HEADERS_DEB="$WORK/vendor/linux-headers-linux-5.10.0_1.0_arm64.deb"
 HWMON_SRC="$WORK/profiles/vendor-5.10/opiai_hwmon"
 SHARED_OVERLAY="$WORK/rootfs-overlay"
+MAINLINE_DIR="$WORK/profiles/mainline-7.3"
 PROFILE_DIR="$WORK/profiles/$KERNEL_PROFILE"
 PROFILE_OVERLAY="$PROFILE_DIR/rootfs-overlay"
+NPU_CLI_SRC="$WORK/profiles/mainline-7.3-npu/userspace/hi1910b-npu"
 
 cleanup() {
     for m in dev/pts dev proc sys run; do
@@ -34,8 +36,25 @@ if [ "${APT_MIRROR:-}" = "ustc" ]; then
     sed -i -E 's|https?://ports\.ubuntu\.com/ubuntu-ports|http://mirrors.ustc.edu.cn/ubuntu-ports|g; s|https?://archive\.ubuntu\.com/ubuntu|http://mirrors.ustc.edu.cn/ubuntu|g' /etc/apt/sources.list.d/ubuntu.sources 2>/dev/null || true
 fi
 apt-get update -qq
-apt-get install -y -qq --no-install-recommends \
-    ca-certificates curl e2fsprogs gcc make libc6-dev bison flex libssl-dev kmod >/dev/null
+BUILDER_PKGS=(ca-certificates curl e2fsprogs gcc make libc6-dev bison flex libssl-dev kmod)
+if [ "$KERNEL_PROFILE" = "mainline-7.3-npu" ]; then
+    BUILDER_PKGS+=(cargo)
+fi
+apt-get install -y -qq --no-install-recommends "${BUILDER_PKGS[@]}" >/dev/null
+
+# 1b. mainline-7.3-npu only: build zero-dependency hi1910b-npu / npu-smi natively in builder container
+NPU_CLI_BIN=""
+if [ "$KERNEL_PROFILE" = "mainline-7.3-npu" ]; then
+    echo "==> Building hi1910b-npu / npu-smi from Rust source (zero external crates)"
+    BUILD_NPU_CLI="/tmp/hi1910b_npu_cli_build"
+    rm -rf "$BUILD_NPU_CLI"
+    cp -a "$NPU_CLI_SRC" "$BUILD_NPU_CLI"
+    rm -rf "$BUILD_NPU_CLI/target" "$BUILD_NPU_CLI/Cargo.lock"
+    cargo test --manifest-path "$BUILD_NPU_CLI/Cargo.toml" --offline -q
+    cargo build --manifest-path "$BUILD_NPU_CLI/Cargo.toml" --release --offline -q
+    NPU_CLI_BIN="$BUILD_NPU_CLI/target/release/hi1910b-npu"
+    ls -lh "$NPU_CLI_BIN"
+fi
 
 # 1. vendor-5.10 only: build Linux native opiai_hwmon.ko from source against vendor 5.10.0+ headers
 HWMON_KO=""
@@ -140,7 +159,12 @@ else
     # Clean mainline rootfs: standard ubuntu user with media/GPU groups, zero Huawei accounts
     apt-get install -y --no-install-recommends alsa-utils iw v4l-utils
     groupadd -g 1000 ubuntu
-    useradd -m -u 1000 -g 1000 -s /bin/bash -G sudo,audio,video,render,input,dialout,adm ubuntu
+    GROUPS_LIST="sudo,audio,video,render,input,dialout,adm"
+    if [ "$KERNEL_PROFILE" = "mainline-7.3-npu" ]; then
+        groupadd --system npu
+        GROUPS_LIST="${GROUPS_LIST},npu"
+    fi
+    useradd -m -u 1000 -g 1000 -s /bin/bash -G "$GROUPS_LIST" ubuntu
 fi
 
 echo "ubuntu:ubuntu" | chpasswd
@@ -184,6 +208,11 @@ cp -R --no-preserve=ownership "$SHARED_OVERLAY/." "$ROOTFS/"
 chmod 600 "$ROOTFS/etc/netplan/01-opiai-net.yaml"
 chmod 755 "$ROOTFS/usr/local/sbin/opiai-firstboot-resize.sh"
 
+if [ "$KERNEL_PROFILE" = "mainline-7.3-npu" ] && [ -d "$MAINLINE_DIR/rootfs-overlay" ]; then
+    echo "==> Applying base mainline-7.3 overlay"
+    cp -R --no-preserve=ownership "$MAINLINE_DIR/rootfs-overlay/." "$ROOTFS/"
+fi
+
 if [ -d "$PROFILE_OVERLAY" ]; then
     echo "==> Applying profile overlay ($KERNEL_PROFILE)"
     cp -R --no-preserve=ownership "$PROFILE_OVERLAY/." "$ROOTFS/"
@@ -192,13 +221,29 @@ fi
 if [ "$KERNEL_PROFILE" = "vendor-5.10" ]; then
     chmod 440 "$ROOTFS/etc/sudoers.d/ascend-hwhiai"
     chmod 755 "$ROOTFS/usr/local/bin/opiai-npu"
-elif [ "$KERNEL_PROFILE" = "mainline-7.3" ]; then
+elif [ "$KERNEL_PROFILE" = "mainline-7.3" ] || [ "$KERNEL_PROFILE" = "mainline-7.3-npu" ]; then
     echo "==> Installing ALSA UCM2 profile (hi1910b)"
     mkdir -p "$ROOTFS/usr/share/alsa/ucm2/conf.d/hi1910b"
-    cp -R --no-preserve=ownership "$PROFILE_DIR/userspace/alsa-ucm2/hi1910b/." "$ROOTFS/usr/share/alsa/ucm2/conf.d/hi1910b/"
+    cp -R --no-preserve=ownership "$MAINLINE_DIR/userspace/alsa-ucm2/hi1910b/." "$ROOTFS/usr/share/alsa/ucm2/conf.d/hi1910b/"
     install -m 0755 "$WORK/tests/board-smoke.sh" "$ROOTFS/usr/local/sbin/hi1910b-smoke"
     install -d "$ROOTFS/usr/share/hi1910b"
     install -m 0644 "$OUT"/{image.rev,kernel.rev,kernel.sha256} "$ROOTFS/usr/share/hi1910b/"
+
+    if [ "$KERNEL_PROFILE" = "mainline-7.3-npu" ]; then
+        echo "==> Installing mainline-7.3-npu kernel modules, hi1910b-npu, and npu-smi"
+        tar --no-same-owner -xzf "$OUT/modules-7.3.tar.gz" -C "$ROOTFS"
+        install -m 0755 "$NPU_CLI_BIN" "$ROOTFS/usr/local/bin/hi1910b-npu"
+        ln -sf /usr/local/bin/hi1910b-npu "$ROOTFS/usr/local/bin/npu-smi"
+        if [ -f "$VENDOR_TAR" ]; then
+            echo "==> Extracting optional TS firmware (tsch_fw.bin) from local vendor bundle"
+            install -d "$ROOTFS/lib/firmware/hi1910b"
+            tar -xzf "$VENDOR_TAR" -O ./var/tsch_fw.bin > "$ROOTFS/lib/firmware/hi1910b/tsch_fw.bin" 2>/dev/null \
+                || tar -xzf "$VENDOR_TAR" -O var/tsch_fw.bin > "$ROOTFS/lib/firmware/hi1910b/tsch_fw.bin"
+            chmod 644 "$ROOTFS/lib/firmware/hi1910b/tsch_fw.bin"
+        else
+            echo "==> Note: $VENDOR_TAR not present; place tsch_fw.bin at /lib/firmware/hi1910b/tsch_fw.bin on the board to boot the NPU"
+        fi
+    fi
 
     echo "==> Installing Realtek firmware from upstream linux-firmware (r8169, rtw88, btrtl)"
     FW_BASE_URL="https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain"
@@ -234,6 +279,12 @@ if [ "$KERNEL_PROFILE" = "vendor-5.10" ]; then
 else
     # Built-in cfg80211 requests regulatory.db before the rootfs is mounted.
     systemctl enable opiai-regdb.service
+    if [ "$KERNEL_PROFILE" = "mainline-7.3-npu" ]; then
+        for d in /lib/modules/*; do
+            [ -d "$d" ] && depmod -a "$(basename "$d")"
+        done
+        systemctl enable hi1910b-npu-ts.service
+    fi
 fi
 ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
 

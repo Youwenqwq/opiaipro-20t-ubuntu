@@ -24,7 +24,7 @@
 | 音频 | 已验证 | RemixV100 3.5mm + HDMI0 LPCM（`card 0: hi1910b`，0 XRUN，ALSA UCM2 切换） |
 | USB-C PD | 已识别，禁用协商 | `i2c-hisi` 可识别 FUSB302 (`0x22`)。请保持禁用，TCPM Hard Reset 可能导致整板掉电 |
 | MIPI CSI-2 / VPC / JPEGD | 未实现 | USB UVC 摄像头可直接经 USB 3.0 使用 |
-| DaVinci NPU | 不支持 | 需要匹配的原厂内核、驱动与用户空间，请使用 [`vendor-5.10` 镜像](vendor-5.10.md) |
+| DaVinci NPU | 试验性支持（`mainline-7.3-npu`） | 标准 `mainline-7.3` 不包含 NPU 驱动；需要主线 NPU 可选用试验性 `--kernel mainline-7.3-npu`（详见下文），需要完整 CANN 9.2.5 生态请使用 [`vendor-5.10` 镜像](vendor-5.10.md) |
 
 ## 桌面与媒体配套
 
@@ -65,6 +65,24 @@ sudo apt install ffmpeg v4l-utils gstreamer1.0-tools gstreamer1.0-plugins-base g
 - **无线规则库**：内置 cfg80211 第一次请求 `regulatory.db` 时根分区还没挂载。`opiai-regdb.service` 在网络启动前重新加载发行版签名数据库，不指定国家代码。可用 `systemctl status opiai-regdb` 和 `iw reg get` 检查。
 - **从旧内核升级**：若旧内核在 GL3523 休眠时直接关机，热重启后可能只出现 `05e3:0610`（USB 2.0）。首次升级后用 `lsusb -d 05e3:0620` 确认 SuperSpeed 集线器在线；缺失时断电重上电一次（新内核关机前会自动唤醒集线器）。
 - **启动槽与根分区**：`assemble_img.sh` 只替换模板主槽（`0x01000000` / `0x03800000`）并校验备槽（`0x09000000` / `0x0B800000`）未变。切换启动槽只更换内核与 DTB，不切换根分区，也不会恢复 NPU 用户空间。
+
+## 试验性主线 NPU 配置（`mainline-7.3-npu`）
+
+`mainline-7.3-npu` 是基于 [linux-hi1910b](https://github.com/Youwenqwq/linux-hi1910b) `hi1910b-7.3-npu` 分支的**试验性**构建配置，保留 `mainline-7.3` 的全部桌面、编解码与虚拟化能力，并额外集成：
+
+- **开源内核驱动**：`hi1910b_npu_ts.ko`（多队列 STARS 调度、SMMUv3 PASID 进程隔离、AI Core 故障温恢复、只读 `busy_ns` / `queues` sysfs 遥测）。
+- **非 root 权限**：内置 `99-hi1910b-npu.rules`（`/dev/hi1910b-npu` 为 `0660 root:npu`），`ubuntu` 用户默认加入 `npu` 组。
+- **用户态工具（源码构建）**：零外部依赖的 Rust 工具 `/usr/local/bin/hi1910b-npu`（设备查询、`.om` 解析与执行、复位）及软链 `/usr/local/bin/npu-smi`（支持 `npu-smi`、`npu-smi info --detail`、`-w` 实时刷新、`--json`、`--health`，全程非 root 可读）。
+
+### 固件说明与使用
+
+- NPU 启动需要原厂 TS 固件 `tsch_fw.bin`（`/lib/firmware/hi1910b/tsch_fw.bin`），本仓库不随代码分发该闭源固件。
+- 若本地构建目录存在已提取的 `vendor/ascend-310b1-25.2.0.tar.gz`，构建脚本会自动提取 `tsch_fw.bin`；否则镜像仍可正常构建启动，`hi1910b-npu-ts.service` 在缺少固件时会自动跳过，后续手动放入 `/lib/firmware/hi1910b/tsch_fw.bin` 并执行 `sudo systemctl start hi1910b-npu-ts` 即可。
+- 单独编译 `mainline-7.3-npu` 内核、DTB 与模块包：
+  ```bash
+  ./profiles/mainline-7.3/build_kernel.sh --profile mainline-7.3-npu
+  ```
+- 注意：该配置处于试验阶段，不兼容华为闭源 CANN 运行时，目前面向 `.om` 模型直跑、自研 AI Core 算子与开源驱动开发。
 
 ## 单独构建内核与打包
 
